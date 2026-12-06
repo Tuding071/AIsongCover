@@ -1,0 +1,115 @@
+name: Train Voice
+on:
+  workflow_dispatch:
+    inputs:
+      model_name:
+        description: Model name
+        default: myvoice
+      epochs:
+        description: Total epochs
+        default: "50"
+      save_every:
+        description: Save every N epochs
+        default: "5"
+      batch_size:
+        description: Batch size
+        default: "4"
+permissions:
+  contents: write
+jobs:
+  train:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Setup RVC
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          python -m pip install pip==24.0 wheel "setuptools<70"
+          git clone --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc
+          cd rvc
+          pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights
+          B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
+          curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
+          curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
+          curl -fL $B/pretrained_v2/f0G40k.pth -o assets/pretrained_v2/f0G40k.pth
+          curl -fL $B/pretrained_v2/f0D40k.pth -o assets/pretrained_v2/f0D40k.pth
+      - name: Prepare data
+        working-directory: rvc
+        env:
+          NAME: ${{ inputs.model_name }}
+        run: |
+          EXP=logs/$NAME
+          mkdir -p $EXP
+          python infer/modules/train/preprocess.py "$GITHUB_WORKSPACE/dataset" 40000 $(nproc) $EXP False 3.0
+          python infer/modules/train/extract/extract_f0_print.py $EXP $(nproc) rmvpe
+          python infer/modules/train/extract_feature_print.py cpu 1 0 $EXP v2 False
+          python - <<'EOF'
+          import os, json
+          name = os.environ["NAME"]
+          exp = f"logs/{name}"
+          cwd = os.getcwd()
+          gt, ft, f0, f0n = (f"{exp}/{d}" for d in ("0_gt_wavs", "3_feature768", "2a_f0", "2b-f0nsf"))
+          names = set(x.split(".")[0] for x in os.listdir(gt)) \
+              & set(x.split(".")[0] for x in os.listdir(ft)) \
+              & set(x.split(".")[0] for x in os.listdir(f0)) \
+              & set(x.split(".")[0] for x in os.listdir(f0n))
+          lines = [f"{cwd}/{gt}/{n}.wav|{cwd}/{ft}/{n}.npy|{cwd}/{f0}/{n}.wav.npy|{cwd}/{f0n}/{n}.wav.npy|0" for n in names]
+          mute = f"{cwd}/logs/mute/0_gt_wavs/mute40k.wav|{cwd}/logs/mute/3_feature768/mute.npy|{cwd}/logs/mute/2a_f0/mute.wav.npy|{cwd}/logs/mute/2b-f0nsf/mute.wav.npy|0"
+          lines += [mute, mute]
+          open(f"{exp}/filelist.txt", "w").write("\n".join(lines))
+          cfg = json.load(open("configs/v1/40k.json"))
+          cfg["train"]["fp16_run"] = False
+          json.dump(cfg, open(f"{exp}/config.json", "w"), indent=4)
+          print(len(names), "clips ready")
+          EOF
+      - name: Train
+        working-directory: rvc
+        run: |
+          timeout 320m python infer/modules/train/train.py -e ${{ inputs.model_name }} -sr 40k -f0 1 -bs ${{ inputs.batch_size }} -te ${{ inputs.epochs }} -se ${{ inputs.save_every }} -pg assets/pretrained_v2/f0G40k.pth -pd assets/pretrained_v2/f0D40k.pth -l 1 -c 0 -sw 1 -v v2 || true
+      - name: Build index
+        if: always()
+        working-directory: rvc
+        continue-on-error: true
+        env:
+          NAME: ${{ inputs.model_name }}
+        run: |
+          python - <<'EOF'
+          import os, numpy as np, faiss
+          from sklearn.cluster import MiniBatchKMeans
+          name = os.environ["NAME"]
+          d = f"logs/{name}/3_feature768"
+          big = np.concatenate([np.load(f"{d}/{f}") for f in sorted(os.listdir(d))], 0)
+          np.random.shuffle(big)
+          if big.shape[0] > 2e5:
+              big = MiniBatchKMeans(n_clusters=10000, batch_size=256, compute_labels=False, init="random").fit(big).cluster_centers_
+          n_ivf = max(1, min(int(16 * np.sqrt(big.shape[0])), big.shape[0] // 39))
+          index = faiss.index_factory(768, f"IVF{n_ivf},Flat")
+          faiss.extract_index_ivf(index).nprobe = 1
+          index.train(big)
+          for i in range(0, big.shape[0], 8192):
+              index.add(big[i:i + 8192])
+          faiss.write_index(index, f"assets/weights/{name}.index")
+          print("index done", big.shape)
+          EOF
+      - name: Release model
+        if: always()
+        run: |
+          N=${{ inputs.model_name }}
+          W=rvc/assets/weights
+          if [ ! -f "$W/$N.pth" ]; then
+            L=$(ls -t $W/${N}_e*.pth 2>/dev/null | head -1)
+            if [ -n "$L" ]; then cp "$L" "$W/$N.pth"; fi
+          fi
+          if [ ! -f "$W/$N.pth" ]; then echo "no model produced"; exit 1; fi
+          TAG=model-$N
+          gh release view $TAG >/dev/null 2>&1 || gh release create $TAG --title "$TAG" --notes "voice model"
+          gh release upload $TAG "$W/$N.pth" --clobber
+          if [ -f "$W/$N.index" ]; then gh release upload $TAG "$W/$N.index" --clobber; fi
