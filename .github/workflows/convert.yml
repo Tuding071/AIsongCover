@@ -1,0 +1,47 @@
+name: Convert
+on:
+  workflow_dispatch:
+    inputs:
+      model_name:
+        description: Model name in models/ (no .pth)
+        default: myvoice
+      pitch:
+        description: Pitch shift in semitones (0 = same, 12 = up an octave)
+        default: "0"
+jobs:
+  convert:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Setup RVC
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          python -m pip install pip==24.0 wheel "setuptools<70"
+          git clone --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc
+          cd rvc
+          pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          mkdir -p assets/hubert assets/rmvpe assets/weights
+          B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
+          curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
+          curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
+          cp .env.example .env
+      - name: Convert
+        run: |
+          M=${{ inputs.model_name }}
+          F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
+          if [ -z "$F" ]; then echo "TobeConvert is empty"; exit 1; fi
+          cp models/$M.pth rvc/assets/weights/$M.pth
+          ffmpeg -y -i "$F" -ac 1 -ar 44100 in.wav
+          mkdir -p out
+          cd rvc
+          python tools/infer_cli.py --f0up_key ${{ inputs.pitch }} --input_path "$GITHUB_WORKSPACE/in.wav" --opt_path "$GITHUB_WORKSPACE/out/${M}_cover.wav" --model_name $M.pth --f0method rmvpe --index_path "" --index_rate 0 --device cpu --is_half False --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-vocal
+          path: out/
+          retention-days: 30
