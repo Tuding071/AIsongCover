@@ -50,9 +50,15 @@ jobs:
         run: |
           EXP=logs/$NAME
           mkdir -p $EXP
+          rm -f "$GITHUB_WORKSPACE/dataset/.gitkeep"
           python infer/modules/train/preprocess.py "$GITHUB_WORKSPACE/dataset" 40000 $(nproc) $EXP False 3.0
-          python infer/modules/train/extract/extract_f0_print.py $EXP $(nproc) rmvpe
-          python infer/modules/train/extract_feature_print.py cpu 1 0 $EXP v2 False
+          find . -path ./logs -prune -o -name "*.py" -print | grep -i -E "extract|train" || true
+          F0=$(find infer tools -name extract_f0_print.py 2>/dev/null | head -1)
+          FT=$(find infer tools -name extract_feature_print.py 2>/dev/null | head -1)
+          echo "F0=$F0 FT=$FT"
+          if [ -z "$F0" ] || [ -z "$FT" ]; then echo "extract scripts not found"; exit 1; fi
+          python $F0 $EXP $(nproc) rmvpe
+          python $FT cpu 1 0 $EXP v2 False
           python - <<'EOF'
           import os, json
           name = os.environ["NAME"]
