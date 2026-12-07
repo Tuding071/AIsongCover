@@ -34,13 +34,14 @@ jobs:
           git clone --depth 1 https://github.com/fumiama/Retrieval-based-Voice-Conversion-WebUI.git rvc
           cd rvc
           pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
-          ls
-          ls requirements
           pip install -r requirements/main.txt
+          pip install "numpy==1.26.4"
+          python -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)"
           mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights
           B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
           curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
+          curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
           curl -fL $B/pretrained_v2/f0G40k.pth -o assets/pretrained_v2/f0G40k.pth
           curl -fL $B/pretrained_v2/f0D40k.pth -o assets/pretrained_v2/f0D40k.pth
       - name: Prepare data
@@ -52,13 +53,8 @@ jobs:
           mkdir -p $EXP
           rm -f "$GITHUB_WORKSPACE/dataset/.gitkeep"
           python infer/modules/train/preprocess.py "$GITHUB_WORKSPACE/dataset" 40000 $(nproc) $EXP False 3.0
-          find . -path ./logs -prune -o -name "*.py" -print | grep -i -E "extract|train" || true
-          F0=$(find infer tools -name extract_f0_print.py 2>/dev/null | head -1)
-          FT=$(find infer tools -name extract_feature_print.py 2>/dev/null | head -1)
-          echo "F0=$F0 FT=$FT"
-          if [ -z "$F0" ] || [ -z "$FT" ]; then echo "extract scripts not found"; exit 1; fi
-          python $F0 $EXP $(nproc) rmvpe
-          python $FT cpu 1 0 $EXP v2 False
+          python infer/modules/train/extract_f0_print.py $EXP $(nproc) rmvpe cpu False
+          python infer/modules/train/extract_feature_print.py cpu 1 0 0 $EXP v2 False
           python - <<'EOF'
           import os, json
           name = os.environ["NAME"]
@@ -81,6 +77,7 @@ jobs:
       - name: Train
         working-directory: rvc
         run: |
+          python infer/modules/train/train.py -h || true
           timeout 320m python infer/modules/train/train.py -e ${{ inputs.model_name }} -sr 40k -f0 1 -bs ${{ inputs.batch_size }} -te ${{ inputs.epochs }} -se ${{ inputs.save_every }} -pg assets/pretrained_v2/f0G40k.pth -pd assets/pretrained_v2/f0D40k.pth -l 1 -c 0 -sw 1 -v v2 || true
       - name: Build index
         if: always()
