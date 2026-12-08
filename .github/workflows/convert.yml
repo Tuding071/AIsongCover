@@ -11,10 +11,13 @@ on:
       index_rate:
         description: Index strength 0 to 1 (higher = closer to the trained voice)
         default: "0.75"
+      test_seconds:
+        description: Only convert the first N seconds (0 = full song)
+        default: "0"
 jobs:
   convert:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -44,7 +47,37 @@ jobs:
           gh release download model-$M --pattern "*.pth" --pattern "*.index" --dir models_dl
           cp models_dl/$M.pth rvc/assets/weights/$M.pth
           ls -lh models_dl
-      - name: Convert
+      - name: Split audio
+        env:
+          TEST_SECONDS: ${{ inputs.test_seconds }}
+        run: |
+          F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
+          if [ -z "$F" ]; then echo "TobeConvert is empty"; exit 1; fi
+          ffmpeg -y -loglevel error -i "$F" -ac 1 -ar 44100 in.wav
+          python - <<'EOF'
+          import os, numpy as np, soundfile as sf
+          x, sr = sf.read("in.wav")
+          if x.ndim > 1:
+              x = x.mean(1)
+          lim = int(os.environ.get("TEST_SECONDS", "0") or 0)
+          if lim:
+              x = x[: lim * sr]
+          target, win, search = 20 * sr, int(0.05 * sr), 3 * sr
+          cuts, pos = [0], 0
+          while len(x) - pos > target + search:
+              lo, hi = pos + target - search, pos + target + search
+              cs = np.cumsum(x[lo:hi] ** 2)
+              e = cs[win:] - cs[:-win]
+              cut = lo + int(np.argmin(e)) + win // 2
+              cuts.append(cut)
+              pos = cut
+          cuts.append(len(x))
+          os.makedirs("chunks", exist_ok=True)
+          for i in range(len(cuts) - 1):
+              sf.write(f"chunks/c{i:03d}.wav", x[cuts[i]:cuts[i + 1]], sr, subtype="PCM_16")
+          print(len(cuts) - 1, "chunks")
+          EOF
+      - name: Convert chunks
         env:
           weight_root: assets/weights
           rmvpe_root: assets/rmvpe
@@ -53,18 +86,38 @@ jobs:
           weight_uvr5_root: assets/uvr5_weights
         run: |
           M=${{ inputs.model_name }}
-          F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
-          if [ -z "$F" ]; then echo "TobeConvert is empty"; exit 1; fi
-          ffmpeg -y -i "$F" -ac 1 -ar 44100 in.wav
-          mkdir -p out
           IDX=""
           RATE=0
           if [ -f models_dl/$M.index ]; then IDX="$GITHUB_WORKSPACE/models_dl/$M.index"; RATE=${{ inputs.index_rate }}; fi
+          mkdir -p outchunks
           cd rvc
           S=$(find . -name infer_cli.py | head -1)
           echo "using $S"
-          python $S --f0up_key ${{ inputs.pitch }} --input_path "$GITHUB_WORKSPACE/in.wav" --opt_path "$GITHUB_WORKSPACE/out/${M}_cover.wav" --model_name $M.pth --f0method rmvpe --index_path "$IDX" --index_rate $RATE --device cpu --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33 || true
-          if [ ! -f "$GITHUB_WORKSPACE/out/${M}_cover.wav" ]; then echo "no output produced"; exit 1; fi
+          for f in "$GITHUB_WORKSPACE"/chunks/c*.wav; do
+            b=$(basename "$f")
+            python $S --f0up_key ${{ inputs.pitch }} --input_path "$f" --opt_path "$GITHUB_WORKSPACE/outchunks/$b" --model_name $M.pth --f0method rmvpe --index_path "$IDX" --index_rate $RATE --device cpu --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33 > /dev/null 2>&1 || true
+            if [ -f "$GITHUB_WORKSPACE/outchunks/$b" ]; then echo "done $b"; else echo "FAILED $b"; fi
+          done
+      - name: Join chunks
+        env:
+          M: ${{ inputs.model_name }}
+        run: |
+          mkdir -p out
+          python - <<'EOF'
+          import os, glob, numpy as np
+          from scipy.io import wavfile
+          M = os.environ["M"]
+          files = sorted(glob.glob("outchunks/c*.wav"))
+          n_in = len(glob.glob("chunks/c*.wav"))
+          if len(files) != n_in:
+              raise SystemExit(f"only {len(files)} of {n_in} chunks converted")
+          parts, sr = [], None
+          for f in files:
+              sr, a = wavfile.read(f)
+              parts.append(a)
+          wavfile.write(f"out/{M}_cover.wav", sr, np.concatenate(parts))
+          print("joined", len(files), "chunks")
+          EOF
       - uses: actions/upload-artifact@v4
         with:
           name: ai-vocal
