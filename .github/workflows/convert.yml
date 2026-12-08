@@ -9,8 +9,8 @@ on:
         description: Pitch shift in semitones (0 = same, 12 = up an octave)
         default: "0"
       index_rate:
-        description: Index strength 0 to 1 (higher = closer to your voice)
-        default: "0.66"
+        description: Index strength 0 to 1 (higher = closer to the trained voice)
+        default: "0.75"
 jobs:
   convert:
     runs-on: ubuntu-22.04
@@ -26,15 +26,17 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           python -m pip install pip==24.0 wheel "setuptools<70"
-          git clone --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc
+          git clone --depth 1 https://github.com/fumiama/Retrieval-based-Voice-Conversion-WebUI.git rvc
           cd rvc
-          pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements/main.txt
+          pip install "numpy==1.26.4"
+          printf 'weight_root=assets/weights\nrmvpe_root=assets/rmvpe\nindex_root=logs\noutside_index_root=assets/indices\nweight_uvr5_root=assets/uvr5_weights\n' > .env
           mkdir -p assets/hubert assets/rmvpe assets/weights
           B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
           curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
-          cp .env.example .env
+          curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
       - name: Pull model from release
         run: |
           M=${{ inputs.model_name }}
@@ -43,6 +45,12 @@ jobs:
           cp models_dl/$M.pth rvc/assets/weights/$M.pth
           ls -lh models_dl
       - name: Convert
+        env:
+          weight_root: assets/weights
+          rmvpe_root: assets/rmvpe
+          index_root: logs
+          outside_index_root: assets/indices
+          weight_uvr5_root: assets/uvr5_weights
         run: |
           M=${{ inputs.model_name }}
           F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
@@ -53,7 +61,10 @@ jobs:
           RATE=0
           if [ -f models_dl/$M.index ]; then IDX="$GITHUB_WORKSPACE/models_dl/$M.index"; RATE=${{ inputs.index_rate }}; fi
           cd rvc
-          python tools/infer_cli.py --f0up_key ${{ inputs.pitch }} --input_path "$GITHUB_WORKSPACE/in.wav" --opt_path "$GITHUB_WORKSPACE/out/${M}_cover.wav" --model_name $M.pth --f0method rmvpe --index_path "$IDX" --index_rate $RATE --device cpu --is_half False --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33
+          S=$(find . -name infer_cli.py | head -1)
+          echo "using $S"
+          python $S --f0up_key ${{ inputs.pitch }} --input_path "$GITHUB_WORKSPACE/in.wav" --opt_path "$GITHUB_WORKSPACE/out/${M}_cover.wav" --model_name $M.pth --f0method rmvpe --index_path "$IDX" --index_rate $RATE --device cpu --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33 || true
+          if [ ! -f "$GITHUB_WORKSPACE/out/${M}_cover.wav" ]; then echo "no output produced"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: ai-vocal
