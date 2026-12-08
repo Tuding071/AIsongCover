@@ -7,7 +7,7 @@ on:
         default: myvoice
       epochs:
         description: Total epochs
-        default: "50"
+        default: "30"
       save_every:
         description: Save every N epochs
         default: "5"
@@ -37,6 +37,7 @@ jobs:
           pip install -r requirements/main.txt
           pip install "numpy==1.26.4"
           python -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)"
+          cp .env.example .env
           mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights
           B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
@@ -76,8 +77,15 @@ jobs:
           EOF
       - name: Train
         working-directory: rvc
+        env:
+          weight_root: assets/weights
+          rmvpe_root: assets/rmvpe
+          index_root: logs
+          outside_index_root: assets/indices
+          weight_uvr5_root: assets/uvr5_weights
         run: |
           timeout 320m python infer/modules/train/train.py -e ${{ inputs.model_name }} -sr 40k -f0 1 -bs ${{ inputs.batch_size }} -te ${{ inputs.epochs }} -se ${{ inputs.save_every }} -pg assets/pretrained_v2/f0G40k.pth -pd assets/pretrained_v2/f0D40k.pth -l 1 -c 0 -sw 1 -v v2 || true
+          ls -lh assets/weights
       - name: Build index
         if: always()
         working-directory: rvc
