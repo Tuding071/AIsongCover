@@ -37,7 +37,7 @@ jobs:
           pip install -r requirements/main.txt
           pip install "numpy==1.26.4"
           python -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)"
-          cp .env.example .env
+          printf 'weight_root=assets/weights\nrmvpe_root=assets/rmvpe\nindex_root=logs\noutside_index_root=assets/indices\nweight_uvr5_root=assets/uvr5_weights\n' > .env
           mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights
           B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
