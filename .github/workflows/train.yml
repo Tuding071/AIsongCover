@@ -7,10 +7,10 @@ on:
         default: myvoice
       epochs:
         description: Total epochs
-        default: "30"
+        default: "50"
       save_every:
         description: Save every N epochs
-        default: "5"
+        default: "10"
       batch_size:
         description: Batch size
         default: "4"
@@ -33,7 +33,7 @@ jobs:
           python -m pip install pip==24.0 wheel "setuptools<70"
           git clone --depth 1 https://github.com/fumiama/Retrieval-based-Voice-Conversion-WebUI.git rvc
           cd rvc
-          pip install torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements/main.txt
           pip install "numpy==1.26.4"
           python -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)"
