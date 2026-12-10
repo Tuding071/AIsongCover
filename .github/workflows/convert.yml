@@ -23,11 +23,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: py
         with:
           python-version: "3.10"
-      - name: Setup RVC
+      - name: Restore setup cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            venv
+            rvc
+            !rvc/assets/weights
+          key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Setup RVC (first run only)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          python -m venv venv
+          . venv/bin/activate
           python -m pip install pip==24.0 wheel "setuptools<70"
           git clone --depth 1 https://github.com/fumiama/Retrieval-based-Voice-Conversion-WebUI.git rvc
           cd rvc
@@ -40,10 +54,15 @@ jobs:
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
           curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
           curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
+      - name: Use environment
+        run: |
+          echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+          echo "RVC commit:"
+          git -C rvc rev-parse HEAD
       - name: Pull model from release
         run: |
           M=${{ inputs.model_name }}
-          mkdir -p models_dl
+          mkdir -p models_dl rvc/assets/weights
           gh release download model-$M --pattern "*.pth" --pattern "*.index" --dir models_dl
           cp models_dl/$M.pth rvc/assets/weights/$M.pth
           ls -lh models_dl
