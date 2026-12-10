@@ -10,7 +10,7 @@ on:
         default: "0"
       index_rate:
         description: Index strength 0 to 1 (higher = closer to the trained voice)
-        default: "0.75"
+        default: "0.6"
       test_seconds:
         description: Only convert the first N seconds (0 = full song)
         default: "0"
@@ -53,7 +53,7 @@ jobs:
         run: |
           F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
           if [ -z "$F" ]; then echo "TobeConvert is empty"; exit 1; fi
-          ffmpeg -y -loglevel error -i "$F" -ac 1 -ar 44100 in.wav
+          ffmpeg -y -loglevel error -i "$F" -ac 1 -ar 48000 in.wav
           python - <<'EOF'
           import os, numpy as np, soundfile as sf
           x, sr = sf.read("in.wav")
@@ -104,19 +104,37 @@ jobs:
         run: |
           mkdir -p out
           python - <<'EOF'
-          import os, glob, numpy as np
-          from scipy.io import wavfile
+          import os, glob, math
+          import numpy as np, soundfile as sf
+          from scipy.signal import resample_poly
           M = os.environ["M"]
-          files = sorted(glob.glob("outchunks/c*.wav"))
-          n_in = len(glob.glob("chunks/c*.wav"))
-          if len(files) != n_in:
-              raise SystemExit(f"only {len(files)} of {n_in} chunks converted")
-          parts, sr = [], None
-          for f in files:
-              sr, a = wavfile.read(f)
+          ins = sorted(glob.glob("chunks/c*.wav"))
+          outs = sorted(glob.glob("outchunks/c*.wav"))
+          if len(outs) != len(ins):
+              raise SystemExit(f"only {len(outs)} of {len(ins)} chunks converted")
+          parts, total_in, sr = [], 0, None
+          for fi, fo in zip(ins, outs):
+              src, sr = sf.read(fi)
+              if src.ndim > 1:
+                  src = src.mean(1)
+              a, osr = sf.read(fo)
+              if a.ndim > 1:
+                  a = a.mean(1)
+              if osr != sr:
+                  g = math.gcd(int(sr), int(osr))
+                  a = resample_poly(a, int(sr) // g, int(osr) // g)
+              n = len(src)
+              total_in += n
+              if len(a) < n:
+                  a = np.pad(a, (0, n - len(a)))
+              else:
+                  a = a[:n]
               parts.append(a)
-          wavfile.write(f"out/{M}_cover.wav", sr, np.concatenate(parts))
-          print("joined", len(files), "chunks")
+          y = np.clip(np.concatenate(parts), -1.0, 1.0)
+          if len(y) != total_in:
+              raise SystemExit(f"length mismatch {len(y)} vs {total_in}")
+          sf.write(f"out/{M}_cover.wav", y, sr, subtype="PCM_16")
+          print("sr", sr, "samples", len(y), "= input length")
           EOF
       - uses: actions/upload-artifact@v4
         with:
