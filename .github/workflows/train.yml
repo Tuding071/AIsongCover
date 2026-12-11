@@ -3,17 +3,21 @@ on:
   workflow_dispatch:
     inputs:
       model_name:
-        description: Model name
-        default: myvoice
+        description: Model name (use a new name for a new model)
+        default: artist1v2
       epochs:
-        description: Total epochs
-        default: "50"
+        description: Epochs to train in this run (added on top when resuming)
+        default: "20"
       save_every:
         description: Save every N epochs
         default: "10"
       batch_size:
         description: Batch size
         default: "4"
+      resume:
+        description: Continue from the saved checkpoint of this model name
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
@@ -22,6 +26,7 @@ jobs:
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
+      NAME: ${{ inputs.model_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,17 +43,21 @@ jobs:
           pip install "numpy==1.26.4"
           python -c "import numpy, torch; print('numpy', numpy.__version__, 'torch', torch.__version__)"
           printf 'weight_root=assets/weights\nrmvpe_root=assets/rmvpe\nindex_root=logs\noutside_index_root=assets/indices\nweight_uvr5_root=assets/uvr5_weights\n' > .env
-          mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights
+          mkdir -p assets/hubert assets/rmvpe assets/pretrained_v2 assets/weights assets/resume
           B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
           curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
           curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
           curl -fL $B/pretrained_v2/f0G40k.pth -o assets/pretrained_v2/f0G40k.pth
           curl -fL $B/pretrained_v2/f0D40k.pth -o assets/pretrained_v2/f0D40k.pth
+      - name: Restore checkpoint
+        if: inputs.resume
+        run: |
+          gh release download "ckpt-$NAME" --pattern "G_latest.pth" --pattern "D_latest.pth" --pattern "epochs.txt" --dir rvc/assets/resume
+          ls -lh rvc/assets/resume
+          echo "epochs trained so far: $(cat rvc/assets/resume/epochs.txt)"
       - name: Prepare data
         working-directory: rvc
-        env:
-          NAME: ${{ inputs.model_name }}
         run: |
           EXP=logs/$NAME
           mkdir -p $EXP
@@ -84,14 +93,19 @@ jobs:
           outside_index_root: assets/indices
           weight_uvr5_root: assets/uvr5_weights
         run: |
-          timeout 320m python infer/modules/train/train.py -e ${{ inputs.model_name }} -sr 40k -f0 1 -bs ${{ inputs.batch_size }} -te ${{ inputs.epochs }} -se ${{ inputs.save_every }} -pg assets/pretrained_v2/f0G40k.pth -pd assets/pretrained_v2/f0D40k.pth -l 1 -c 0 -sw 1 -v v2 || true
-          ls -lh assets/weights
+          PG=assets/pretrained_v2/f0G40k.pth
+          PD=assets/pretrained_v2/f0D40k.pth
+          if [ "${{ inputs.resume }}" = "true" ]; then
+            PG=assets/resume/G_latest.pth
+            PD=assets/resume/D_latest.pth
+          fi
+          echo "starting from $PG"
+          timeout 320m python infer/modules/train/train.py -e "$NAME" -sr 40k -f0 1 -bs ${{ inputs.batch_size }} -te ${{ inputs.epochs }} -se ${{ inputs.save_every }} -pg "$PG" -pd "$PD" -l 1 -c 0 -sw 1 -v v2 2>&1 | tee train_out.log || true
+          ls -lh assets/weights logs/$NAME | head -40
       - name: Build index
         if: always()
         working-directory: rvc
         continue-on-error: true
-        env:
-          NAME: ${{ inputs.model_name }}
         run: |
           python - <<'EOF'
           import os, numpy as np, faiss
@@ -111,17 +125,44 @@ jobs:
           faiss.write_index(index, f"assets/weights/{name}.index")
           print("index done", big.shape)
           EOF
-      - name: Release model
+      - name: Release model and checkpoint
         if: always()
+        env:
+          SAVE_EVERY: ${{ inputs.save_every }}
+          EPOCHS: ${{ inputs.epochs }}
+          RESUME: ${{ inputs.resume }}
         run: |
-          N=${{ inputs.model_name }}
+          N="$NAME"
           W=rvc/assets/weights
           if [ ! -f "$W/$N.pth" ]; then
             L=$(ls -t $W/${N}_e*.pth 2>/dev/null | head -1)
             if [ -n "$L" ]; then cp "$L" "$W/$N.pth"; fi
           fi
           if [ ! -f "$W/$N.pth" ]; then echo "no model produced"; exit 1; fi
+          DONE=$(grep -oE "====> Epoch: [0-9]+" rvc/train_out.log | tail -1 | grep -oE "[0-9]+$" || true)
+          DONE=${DONE:-0}
+          if [ "$DONE" -ge "$EPOCHS" ]; then SAVED=$EPOCHS; else SAVED=$(( DONE / SAVE_EVERY * SAVE_EVERY )); fi
+          PREV=0
+          if [ "$RESUME" = "true" ] && [ -f rvc/assets/resume/epochs.txt ]; then PREV=$(cat rvc/assets/resume/epochs.txt); fi
+          TOTAL=$(( PREV + SAVED ))
+          echo "epochs completed this run: $DONE, saved: $SAVED, total: $TOTAL"
           TAG=model-$N
           gh release view $TAG >/dev/null 2>&1 || gh release create $TAG --title "$TAG" --notes "voice model"
           gh release upload $TAG "$W/$N.pth" --clobber
           if [ -f "$W/$N.index" ]; then gh release upload $TAG "$W/$N.index" --clobber; fi
+          CK=rvc/logs/$N
+          if [ "$SAVED" -gt 0 ] && [ -f "$CK/G_latest.pth" ] && [ -f "$CK/D_latest.pth" ]; then
+            CT=ckpt-$N
+            gh release view $CT >/dev/null 2>&1 || gh release create $CT --title "$CT" --notes "training checkpoints"
+            echo "$TOTAL" > epochs.txt
+            mkdir -p snap
+            for f in $W/${N}_e*_s*.pth; do
+              [ -f "$f" ] || continue
+              e=$(basename "$f" | sed -E 's/.*_e([0-9]+)_s[0-9]+\.pth/\1/')
+              cp "$f" "snap/${N}_ep$((PREV + e)).pth"
+            done
+            gh release upload $CT "$CK/G_latest.pth" "$CK/D_latest.pth" epochs.txt --clobber
+            if ls snap/*.pth >/dev/null 2>&1; then gh release upload $CT snap/*.pth --clobber; fi
+          else
+            echo "no new checkpoint saved, the old one is kept"
+          fi
