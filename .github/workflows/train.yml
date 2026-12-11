@@ -11,6 +11,9 @@ on:
       save_every:
         description: Save every N epochs
         default: "10"
+      release_every:
+        description: Make a separate model release every N total epochs
+        default: "20"
       batch_size:
         description: Batch size
         default: "4"
@@ -131,6 +134,7 @@ jobs:
           SAVE_EVERY: ${{ inputs.save_every }}
           EPOCHS: ${{ inputs.epochs }}
           RESUME: ${{ inputs.resume }}
+          REL_EVERY: ${{ inputs.release_every }}
         run: |
           N="$NAME"
           W=rvc/assets/weights
@@ -147,7 +151,7 @@ jobs:
           TOTAL=$(( PREV + SAVED ))
           echo "epochs completed this run: $DONE, saved: $SAVED, total: $TOTAL"
           TAG=model-$N
-          gh release view $TAG >/dev/null 2>&1 || gh release create $TAG --title "$TAG" --notes "voice model"
+          gh release view $TAG >/dev/null 2>&1 || gh release create $TAG --title "$TAG" --notes "voice model (latest)"
           gh release upload $TAG "$W/$N.pth" --clobber
           if [ -f "$W/$N.index" ]; then gh release upload $TAG "$W/$N.index" --clobber; fi
           CK=rvc/logs/$N
@@ -155,14 +159,23 @@ jobs:
             CT=ckpt-$N
             gh release view $CT >/dev/null 2>&1 || gh release create $CT --title "$CT" --notes "training checkpoints"
             echo "$TOTAL" > epochs.txt
-            mkdir -p snap
+            gh release upload $CT "$CK/G_latest.pth" "$CK/D_latest.pth" epochs.txt --clobber
+          else
+            echo "no new checkpoint saved, the old one is kept"
+          fi
+          if [ "$REL_EVERY" -gt 0 ]; then
             for f in $W/${N}_e*_s*.pth; do
               [ -f "$f" ] || continue
               e=$(basename "$f" | sed -E 's/.*_e([0-9]+)_s[0-9]+\.pth/\1/')
-              cp "$f" "snap/${N}_ep$((PREV + e)).pth"
+              T=$(( PREV + e ))
+              if [ $(( T % REL_EVERY )) -eq 0 ]; then
+                MN="${N}-ep${T}"
+                mkdir -p "ms/$MN"
+                cp "$f" "ms/$MN/$MN.pth"
+                if [ -f "$W/$N.index" ]; then cp "$W/$N.index" "ms/$MN/$MN.index"; fi
+                gh release view "model-$MN" >/dev/null 2>&1 || gh release create "model-$MN" --title "model-$MN" --notes "$N after $T epochs"
+                gh release upload "model-$MN" ms/$MN/* --clobber
+                echo "released model-$MN"
+              fi
             done
-            gh release upload $CT "$CK/G_latest.pth" "$CK/D_latest.pth" epochs.txt --clobber
-            if ls snap/*.pth >/dev/null 2>&1; then gh release upload $CT snap/*.pth --clobber; fi
-          else
-            echo "no new checkpoint saved, the old one is kept"
           fi
