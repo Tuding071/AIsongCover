@@ -197,5 +197,5 @@ jobs:
         with:
           name: ${{ matrix.idx }} - ${{ env.SAFE }}
           path: work/out/
-          retention-days: 30
+          retention-days: 1
           compression-level: 0
