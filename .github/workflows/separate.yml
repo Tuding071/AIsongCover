@@ -6,6 +6,9 @@ on:
         description: Keep lead vocal only (remove backing vocals)
         type: boolean
         default: true
+      overlap:
+        description: Overlap 2-8 (lower is faster, higher is better quality)
+        default: "2"
       dereverb_model:
         description: De-reverb and de-echo model
         default: dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
@@ -94,10 +97,10 @@ jobs:
     needs: [prepare, setup]
     name: song ${{ matrix.idx }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 330
+    timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 20
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -156,6 +159,7 @@ jobs:
         run: |
           cd work
           MD="$GITHUB_WORKSPACE/models"
+          OV="${{ inputs.overlap }}"
           cat > pick.py <<'EOF'
           import sys, os
           d, mode = sys.argv[1], sys.argv[2]
@@ -175,15 +179,18 @@ jobs:
               sys.exit(1)
           print(os.path.join(d, r))
           EOF
-          audio-separator src.wav -m "$VOCAL_MODEL" --model_file_dir "$MD" --output_dir p1 --output_format WAV
+          echo "pass 1: vocal split"
+          audio-separator src.wav -m "$VOCAL_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p1 --output_format WAV
           cp "$(python3 pick.py p1 vocals)" stage1.wav
           cp "$(python3 pick.py p1 inst)" inst.wav
           cp stage1.wav final_in.wav
           if [ "${{ inputs.use_karaoke }}" = "true" ]; then
-            audio-separator stage1.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --output_dir p2 --output_format WAV
+            echo "pass 2: lead vocal only"
+            audio-separator stage1.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p2 --output_format WAV
             cp "$(python3 pick.py p2 vocals)" final_in.wav
           fi
-          audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --output_dir p3 --output_format WAV
+          echo "pass 3: de-reverb and de-echo"
+          audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p3 --output_format WAV
           cp "$(python3 pick.py p3 dry)" dry.wav
           mkdir -p out
           ffmpeg -y -loglevel error -i dry.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
