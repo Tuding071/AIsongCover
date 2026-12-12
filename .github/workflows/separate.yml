@@ -2,16 +2,23 @@ name: Separate
 on:
   workflow_dispatch:
     inputs:
+      vocal_model:
+        description: Vocal model (first pass)
+        default: model_bs_roformer_ep_317_sdr_12.9755.ckpt
       use_karaoke:
-        description: Keep lead vocal only (remove backing vocals)
+        description: Keep lead vocal only (can drop backing vocals and soft lines)
+        type: boolean
+        default: false
+      dereverb:
+        description: Remove reverb and echo from the cleaned vocal
         type: boolean
         default: true
-      overlap:
-        description: Overlap 2-8 (lower is faster, higher is better quality)
-        default: "2"
       dereverb_model:
         description: De-reverb and de-echo model
         default: dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
+      overlap:
+        description: Overlap 2-8 (lower is faster, higher is better quality)
+        default: "2"
       instrumental_format:
         description: Instrumental file format
         type: choice
@@ -20,7 +27,7 @@ on:
           - flac
         default: opus
 env:
-  VOCAL_MODEL: model_bs_roformer_ep_317_sdr_12.9755.ckpt
+  VOCAL_MODEL: ${{ inputs.vocal_model }}
   KARAOKE_MODEL: mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
   DEREVERB_MODEL: ${{ inputs.dereverb_model }}
 jobs:
@@ -160,6 +167,8 @@ jobs:
           cd work
           MD="$GITHUB_WORKSPACE/models"
           OV="${{ inputs.overlap }}"
+          KARAOKE="${{ inputs.use_karaoke }}"
+          DEREV="${{ inputs.dereverb }}"
           cat > pick.py <<'EOF'
           import sys, os
           d, mode = sys.argv[1], sys.argv[2]
@@ -171,7 +180,8 @@ jobs:
           if mode == "vocals":
               r = find(lambda n: "(vocals)" in n)
           elif mode == "inst":
-              r = find(lambda n: "(instrumental)" in n)
+              r = (find(lambda n: "(instrumental)" in n) or find(lambda n: "(other)" in n)
+                   or find(lambda n: "(no vocals)" in n or "(no_vocals)" in n))
           else:
               r = find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
           if not r:
@@ -179,21 +189,29 @@ jobs:
               sys.exit(1)
           print(os.path.join(d, r))
           EOF
-          echo "pass 1: vocal split"
+          echo "pass 1: vocal split with $VOCAL_MODEL"
           audio-separator src.wav -m "$VOCAL_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p1 --output_format WAV
-          cp "$(python3 pick.py p1 vocals)" stage1.wav
+          cp "$(python3 pick.py p1 vocals)" raw.wav
           cp "$(python3 pick.py p1 inst)" inst.wav
-          cp stage1.wav final_in.wav
-          if [ "${{ inputs.use_karaoke }}" = "true" ]; then
+          cp raw.wav final_in.wav
+          if [ "$KARAOKE" = "true" ]; then
             echo "pass 2: lead vocal only"
-            audio-separator stage1.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p2 --output_format WAV
+            audio-separator raw.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p2 --output_format WAV
             cp "$(python3 pick.py p2 vocals)" final_in.wav
           fi
-          echo "pass 3: de-reverb and de-echo"
-          audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p3 --output_format WAV
-          cp "$(python3 pick.py p3 dry)" dry.wav
+          cp final_in.wav clean.wav
+          if [ "$DEREV" = "true" ]; then
+            echo "pass 3: de-reverb and de-echo"
+            audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p3 --output_format WAV
+            cp "$(python3 pick.py p3 dry)" clean.wav
+          fi
           mkdir -p out
-          ffmpeg -y -loglevel error -i dry.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          if [ "$KARAOKE" = "true" ] || [ "$DEREV" = "true" ]; then
+            ffmpeg -y -loglevel error -i raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal raw.flac"
+            ffmpeg -y -loglevel error -i clean.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          else
+            ffmpeg -y -loglevel error -i raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          fi
           if [ "${{ inputs.instrumental_format }}" = "flac" ]; then
             ffmpeg -y -loglevel error -i inst.wav -c:a flac -compression_level 8 "out/$SAFE instrumental.flac"
           else
