@@ -4,6 +4,16 @@ on:
     inputs:
       vocal_model:
         description: Vocal model (first pass)
+        type: choice
+        options:
+          - model_bs_roformer_ep_317_sdr_12.9755.ckpt
+          - model_bs_roformer_ep_368_sdr_12.9628.ckpt
+          - vocals_mel_band_roformer.ckpt
+          - mel_band_roformer_kim_ft_unwa.ckpt
+          - model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt
+          - MDX23C-8KFFT-InstVoc_HQ.ckpt
+          - MDX23C-8KFFT-InstVoc_HQ_2.ckpt
+          - Kim_Vocal_2.onnx
         default: model_bs_roformer_ep_317_sdr_12.9755.ckpt
       use_karaoke:
         description: Keep lead vocal only (can drop backing vocals and soft lines)
@@ -15,6 +25,13 @@ on:
         default: true
       dereverb_model:
         description: De-reverb and de-echo model
+        type: choice
+        options:
+          - dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
+          - dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt
+          - deverb_bs_roformer_8_384dim_10depth.ckpt
+          - MDX23C-De-Reverb-aufr33-jarredou.ckpt
+          - UVR-DeEcho-DeReverb.pth
         default: dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
       overlap:
         description: Overlap 2-8 (lower is faster, higher is better quality)
@@ -26,6 +43,16 @@ on:
           - opus
           - flac
         default: opus
+      parallel_split:
+        description: Split each song into chunks and run them on many runners (faster)
+        type: boolean
+        default: false
+      chunk_seconds:
+        description: Parallel mode, target length of each chunk in seconds
+        default: "25"
+      context_seconds:
+        description: Parallel mode, extra audio kept on both sides of each chunk
+        default: "4"
 env:
   VOCAL_MODEL: ${{ inputs.vocal_model }}
   KARAOKE_MODEL: mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
@@ -100,7 +127,10 @@ jobs:
               s.load_model(model_filename=m)
               print("ready", m)
           EOF
+
+  # ---------- normal mode: one job per song ----------
   separate:
+    if: ${{ !inputs.parallel_split }}
     needs: [prepare, setup]
     name: song ${{ matrix.idx }}
     runs-on: ubuntu-22.04
@@ -222,5 +252,340 @@ jobs:
         with:
           name: ${{ matrix.idx }} - ${{ env.SAFE }}
           path: work/out/
+          retention-days: 1
+          compression-level: 0
+
+  # ---------- parallel mode: fetch, collect, chunk, join ----------
+  fetch:
+    if: ${{ inputs.parallel_split }}
+    needs: [prepare, setup]
+    name: fetch ${{ matrix.idx }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Restore cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            venv
+            models
+          key: sep-env-v1-${{ runner.os }}
+          fail-on-cache-miss: true
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+          venv/bin/pip install -U "yt-dlp[default]"
+      - name: Get audio
+        env:
+          KIND: ${{ matrix.kind }}
+          VALUE: ${{ matrix.value }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          IDX: ${{ matrix.idx }}
+        run: |
+          mkdir -p work && cd work
+          if [ "$KIND" = "url" ]; then
+            COOK=""
+            if [ -n "$YT_COOKIES" ]; then printf '%s' "$YT_COOKIES" > cookies.txt; COOK="--cookies cookies.txt"; fi
+            ok=0
+            for extra in "" "--js-runtimes node" "--extractor-args youtube:player_client=tv,web_safari"; do
+              if yt-dlp $extra $COOK --no-playlist -f "bestaudio/best" -x --audio-format wav --write-info-json -o "src.%(ext)s" "$VALUE"; then ok=1; break; fi
+            done
+            if [ "$ok" != "1" ]; then
+              echo "Download failed for $VALUE. YouTube may be blocking GitHub. Put the audio file in the folder instead."
+              exit 1
+            fi
+            export TITLE=$(python3 -c "import json;print(json.load(open('src.info.json')).get('title',''))")
+          else
+            ffmpeg -y -loglevel error -i "$GITHUB_WORKSPACE/$VALUE" src.wav
+            T=$(basename "$VALUE")
+            export TITLE="${T%.*}"
+          fi
+          SAFE=$(python3 - <<'EOF'
+          import os, re
+          t = re.sub(r"[^\w .-]", "", os.environ.get("TITLE", ""))
+          t = re.sub(r"\s+", " ", t).strip()[:80].strip(" ._-")
+          print(t or "song " + os.environ["IDX"])
+          EOF
+          )
+          echo "SAFE=$SAFE" >> $GITHUB_ENV
+          echo "title: $SAFE"
+          ls -lh
+      - name: Split into chunks
+        env:
+          IDX: ${{ matrix.idx }}
+          CHUNK: ${{ inputs.chunk_seconds }}
+          CONTEXT: ${{ inputs.context_seconds }}
+        run: |
+          cd work
+          ffmpeg -y -loglevel error -i src.wav -ac 2 -ar 44100 src44.wav
+          python3 - <<'EOF'
+          import os, json, math
+          import numpy as np, soundfile as sf
+          idx = int(os.environ["IDX"])
+          title = os.environ["SAFE"]
+          x, sr = sf.read("src44.wav")
+          if x.ndim == 1:
+              x = np.stack([x, x], 1)
+          L = len(x)
+          mono = x.mean(1)
+          target = int(float(os.environ["CHUNK"]) * sr)
+          if math.ceil(L / target) > 15:
+              target = math.ceil(L / 15)
+          win = int(0.05 * sr)
+          search = int(min(3.0, target / sr / 4) * sr)
+          bounds, pos = [0], 0
+          while L - pos > target + 2 * search:
+              lo, hi = pos + target - search, pos + target + search
+              en = np.cumsum(mono[lo:hi] ** 2)
+              e = en[win:] - en[:-win]
+              cut = lo + int(np.argmin(e)) + win // 2
+              bounds.append(cut)
+              pos = cut
+          bounds.append(L)
+          ov = int(float(os.environ["CONTEXT"]) * sr)
+          os.makedirs("chunks", exist_ok=True)
+          os.makedirs("planout", exist_ok=True)
+          chunks = []
+          for i in range(len(bounds) - 1):
+              s, e = max(0, bounds[i] - ov), min(L, bounds[i + 1] + ov)
+              name = f"c{i:03d}.wav"
+              sf.write(f"chunks/{name}", x[s:e], sr, subtype="PCM_16")
+              chunks.append({"name": name, "s": int(s), "e": int(e), "b0": int(bounds[i]), "b1": int(bounds[i + 1])})
+          plan = {"song": idx, "title": title, "sr": int(sr), "length": int(L), "chunks": chunks}
+          json.dump(plan, open(f"planout/plan-{idx}.json", "w"))
+          print(len(chunks), "chunks for song", idx)
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunks-${{ matrix.idx }}
+          path: work/chunks/
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ matrix.idx }}
+          path: work/planout/
+          retention-days: 1
+  collect:
+    if: ${{ !cancelled() && inputs.parallel_split }}
+    needs: fetch
+    runs-on: ubuntu-22.04
+    outputs:
+      chunks: ${{ steps.build.outputs.chunks }}
+      songs: ${{ steps.build.outputs.songs }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plan-*
+          merge-multiple: true
+          path: plans
+      - name: Build job lists
+        id: build
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          songs, chunks = [], []
+          for p in sorted(glob.glob("plans/plan-*.json")):
+              m = json.load(open(p))
+              songs.append({"song": m["song"], "manifest": m})
+              for c in m["chunks"]:
+                  chunks.append({"song": m["song"], "name": c["name"], "id": "%d-%s" % (m["song"], c["name"][1:4])})
+          if not chunks:
+              raise SystemExit("nothing to process, every download failed")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write("chunks=" + json.dumps({"include": chunks}) + "\n")
+              o.write("songs=" + json.dumps({"include": songs}) + "\n")
+          print(len(songs), "songs,", len(chunks), "chunks")
+          EOF
+  chunk:
+    if: ${{ !cancelled() && needs.collect.result == 'success' }}
+    needs: collect
+    name: chunk ${{ matrix.id }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 15
+      matrix: ${{ fromJson(needs.collect.outputs.chunks || '{"include":[{"song":0,"name":"c000.wav","id":"0-000"}]}') }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Restore cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            venv
+            models
+          key: sep-env-v1-${{ runner.os }}
+          fail-on-cache-miss: true
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+      - uses: actions/download-artifact@v4
+        with:
+          name: chunks-${{ matrix.song }}
+          path: in
+      - name: Separate chunk
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          mkdir -p work && cd work
+          cp "$GITHUB_WORKSPACE/in/$NAME" src.wav
+          MD="$GITHUB_WORKSPACE/models"
+          OV="${{ inputs.overlap }}"
+          KARAOKE="${{ inputs.use_karaoke }}"
+          DEREV="${{ inputs.dereverb }}"
+          cat > pick.py <<'EOF'
+          import sys, os
+          d, mode = sys.argv[1], sys.argv[2]
+          files = sorted(os.listdir(d))
+          def find(pred):
+              for f in files:
+                  if pred(f.lower()):
+                      return f
+          if mode == "vocals":
+              r = find(lambda n: "(vocals)" in n)
+          elif mode == "inst":
+              r = (find(lambda n: "(instrumental)" in n) or find(lambda n: "(other)" in n)
+                   or find(lambda n: "(no vocals)" in n or "(no_vocals)" in n))
+          else:
+              r = find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+          if not r:
+              print("stem not found in " + d + ": " + ", ".join(files), file=sys.stderr)
+              sys.exit(1)
+          print(os.path.join(d, r))
+          EOF
+          audio-separator src.wav -m "$VOCAL_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --normalization 1.0 --output_dir p1 --output_format WAV
+          cp "$(python3 pick.py p1 vocals)" raw.wav
+          cp "$(python3 pick.py p1 inst)" inst.wav
+          cp raw.wav final_in.wav
+          if [ "$KARAOKE" = "true" ]; then
+            audio-separator raw.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --normalization 1.0 --output_dir p2 --output_format WAV
+            cp "$(python3 pick.py p2 vocals)" final_in.wav
+          fi
+          cp final_in.wav clean.wav
+          if [ "$DEREV" = "true" ]; then
+            audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --normalization 1.0 --output_dir p3 --output_format WAV
+            cp "$(python3 pick.py p3 dry)" clean.wav
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/part/raw" "$GITHUB_WORKSPACE/part/clean" "$GITHUB_WORKSPACE/part/inst"
+          cp raw.wav "$GITHUB_WORKSPACE/part/raw/$NAME"
+          cp clean.wav "$GITHUB_WORKSPACE/part/clean/$NAME"
+          cp inst.wav "$GITHUB_WORKSPACE/part/inst/$NAME"
+          ls -lh "$GITHUB_WORKSPACE"/part/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.id }}
+          path: part/
+          retention-days: 1
+          compression-level: 0
+  join:
+    if: ${{ !cancelled() && needs.collect.result == 'success' }}
+    needs: [collect, chunk]
+    name: join song ${{ matrix.song }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.collect.outputs.songs || '{"include":[{"song":0}]}') }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install numpy scipy soundfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-${{ matrix.song }}-*
+          merge-multiple: true
+          path: parts
+      - name: Join chunks
+        env:
+          MANIFEST: ${{ toJson(matrix.manifest) }}
+          KARAOKE: ${{ inputs.use_karaoke }}
+          DEREV: ${{ inputs.dereverb }}
+          INSTFMT: ${{ inputs.instrumental_format }}
+        run: |
+          NEED_CLEAN=false
+          if [ "$KARAOKE" = "true" ] || [ "$DEREV" = "true" ]; then NEED_CLEAN=true; fi
+          export NEED_CLEAN
+          python - <<'EOF'
+          import os, json, math
+          import numpy as np, soundfile as sf
+          from scipy.signal import resample_poly
+          m = json.loads(os.environ["MANIFEST"])
+          sr, L, title = int(m["sr"]), int(m["length"]), m["title"]
+          h = int(0.08 * sr) // 2
+          def build(kind):
+              y = np.zeros((L, 2))
+              for c in m["chunks"]:
+                  p = "parts/%s/%s" % (kind, c["name"])
+                  if not os.path.exists(p):
+                      raise SystemExit("missing " + p + " (a chunk job probably failed, use Re-run failed jobs)")
+                  a, osr = sf.read(p)
+                  if a.ndim == 1:
+                      a = np.stack([a, a], 1)
+                  if int(osr) != sr:
+                      g = math.gcd(sr, int(osr))
+                      a = resample_poly(a, sr // g, int(osr) // g, axis=0)
+                  s, e = c["s"], c["e"]
+                  n = e - s
+                  if len(a) < n:
+                      a = np.pad(a, ((0, n - len(a)), (0, 0)))
+                  else:
+                      a = a[:n]
+                  b0, b1 = c["b0"] - s, c["b1"] - s
+                  first, last = c["b0"] == 0, c["b1"] == L
+                  w = np.zeros(n)
+                  w[(b0 if first else max(b0 - h, 0)):(b1 if last else min(b1 + h, n))] = 1.0
+                  if not first:
+                      r = np.arange(max(b0 - h, 0), min(b0 + h, n))
+                      w[r] = (r - (b0 - h)) / (2 * h)
+                  if not last:
+                      r = np.arange(max(b1 - h, 0), min(b1 + h, n))
+                      w[r] = 1.0 - (r - (b1 - h)) / (2 * h)
+                  y[s:e] += a * w[:, None]
+              return y
+          def save(name, y):
+              sf.write(name, np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
+          save("tmp_raw.wav", build("raw"))
+          save("tmp_inst.wav", build("inst"))
+          if os.environ["NEED_CLEAN"] == "true":
+              save("tmp_clean.wav", build("clean"))
+          open("title.txt", "w").write(title)
+          print("joined", len(m["chunks"]), "chunks,", L, "samples")
+          EOF
+          SAFE=$(cat title.txt)
+          echo "SAFE=$SAFE" >> $GITHUB_ENV
+          mkdir -p out
+          if [ "$NEED_CLEAN" = "true" ]; then
+            ffmpeg -y -loglevel error -i tmp_raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal raw.flac"
+            ffmpeg -y -loglevel error -i tmp_clean.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          else
+            ffmpeg -y -loglevel error -i tmp_raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          fi
+          if [ "$INSTFMT" = "flac" ]; then
+            ffmpeg -y -loglevel error -i tmp_inst.wav -c:a flac -compression_level 8 "out/$SAFE instrumental.flac"
+          else
+            ffmpeg -y -loglevel error -i tmp_inst.wav -c:a libopus -b:a 192k "out/$SAFE instrumental.opus"
+          fi
+          ls -lh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.song }} - ${{ env.SAFE }}
+          path: out/
           retention-days: 1
           compression-level: 0
