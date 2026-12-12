@@ -1,4 +1,5 @@
 name: Convert
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,10 +15,13 @@ on:
       test_seconds:
         description: Only convert the first N seconds (0 = full song)
         default: "0"
+
 permissions:
   contents: read
+
 env:
   GH_TOKEN: ${{ github.token }}
+
 jobs:
   setup:
     runs-on: ubuntu-22.04
@@ -26,6 +30,7 @@ jobs:
         id: py
         with:
           python-version: "3.10"
+
       - name: Restore setup cache
         id: cache
         uses: actions/cache@v4
@@ -35,6 +40,7 @@ jobs:
             rvc
             !rvc/assets/weights
           key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
+
       - name: Setup RVC (first run only)
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -53,6 +59,7 @@ jobs:
           curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
           curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
           curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
+
   split:
     needs: setup
     runs-on: ubuntu-22.04
@@ -60,10 +67,12 @@ jobs:
       matrix: ${{ steps.split.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         id: py
         with:
           python-version: "3.10"
+
       - name: Restore setup cache
         uses: actions/cache/restore@v4
         with:
@@ -73,10 +82,12 @@ jobs:
             !rvc/assets/weights
           key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
           fail-on-cache-miss: true
+
       - name: Tools
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+
       - name: Split audio
         id: split
         env:
@@ -125,6 +136,7 @@ jobs:
               o.write("matrix=" + json.dumps({"include": groups}) + "\n")
           print(len(chunks), "chunks in", len(groups), "jobs")
           EOF
+
       - uses: actions/upload-artifact@v4
         with:
           name: chunks
@@ -132,6 +144,7 @@ jobs:
           retention-days: 1
           overwrite: true
           compression-level: 0
+
   convert:
     needs: split
     name: chunks ${{ matrix.group }}
@@ -143,10 +156,12 @@ jobs:
       matrix: ${{ fromJson(needs.split.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         id: py
         with:
           python-version: "3.10"
+
       - name: Restore setup cache
         uses: actions/cache/restore@v4
         with:
@@ -156,14 +171,17 @@ jobs:
             !rvc/assets/weights
           key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
           fail-on-cache-miss: true
+
       - name: Tools
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+
       - uses: actions/download-artifact@v4
         with:
           name: chunks
           path: chunks
+
       - name: Pull model from release
         env:
           MODEL: ${{ inputs.model_name }}
@@ -172,10 +190,12 @@ jobs:
           gh release download "model-$MODEL" --pattern "*.pth" --pattern "*.index" --dir models_dl
           cp "models_dl/$MODEL.pth" "rvc/assets/weights/$MODEL.pth"
           ls -lh models_dl
+
       - name: Convert chunks
         env:
           MODEL: ${{ inputs.model_name }}
           PITCH: ${{ inputs.pitch }}
+          INDEX_RATE: ${{ inputs.index_rate }}
           FILES: ${{ matrix.files }}
           weight_root: assets/weights
           rmvpe_root: assets/rmvpe
@@ -185,7 +205,10 @@ jobs:
         run: |
           IDX=""
           RATE=0
-          if [ -f "models_dl/$MODEL.index" ]; then IDX="$GITHUB_WORKSPACE/models_dl/$MODEL.index"; RATE="${{ inputs.index_rate }}"; fi
+          if [ -f "models_dl/$MODEL.index" ]; then
+            IDX="$GITHUB_WORKSPACE/models_dl/$MODEL.index"
+            RATE="$INDEX_RATE"
+          fi
           export IDX RATE SRC_DIR="$GITHUB_WORKSPACE/chunks" DST_DIR="$GITHUB_WORKSPACE/outchunks"
           cat > convert_group.py <<'EOF'
           import os, sys, traceback
@@ -239,6 +262,7 @@ jobs:
             if [ -f "$DST_DIR/$f" ]; then echo "ok $f"; else echo "MISSING $f"; missing=1; fi
           done
           exit $missing
+
       - uses: actions/upload-artifact@v4
         with:
           name: out-${{ matrix.group }}
@@ -246,6 +270,7 @@ jobs:
           retention-days: 1
           overwrite: true
           compression-level: 0
+
   join:
     needs: [split, convert]
     runs-on: ubuntu-22.04
@@ -253,17 +278,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+
       - name: Install join tools
         run: pip install numpy scipy soundfile
+
       - uses: actions/download-artifact@v4
         with:
           name: chunks
           path: chunks
+
       - uses: actions/download-artifact@v4
         with:
           pattern: out-*
           merge-multiple: true
           path: outchunks
+
       - name: Join chunks
         env:
           MODEL: ${{ inputs.model_name }}
@@ -300,6 +329,7 @@ jobs:
           sf.write(f"out/{title} - {M}.wav", y, sr, subtype="PCM_16")
           print("sr", sr, "samples", len(y), "= input length")
           EOF
+
       - uses: actions/upload-artifact@v4
         with:
           name: ai-vocal
