@@ -1,308 +1,226 @@
-name: Convert
+name: Separate
 on:
   workflow_dispatch:
     inputs:
-      model_name:
-        description: Model name (the release is model-<name>, e.g. artist1v2-ep20)
-        default: artist1v2-ep20
-      pitch:
-        description: Pitch shift in semitones (0 = same, 12 = up an octave)
-        default: "0"
-      index_rate:
-        description: Index strength 0 to 1 (higher = closer to the trained voice)
-        default: "0.6"
-      test_seconds:
-        description: Only convert the first N seconds (0 = full song)
-        default: "0"
-permissions:
-  contents: read
+      vocal_model:
+        description: Vocal model (first pass)
+        default: model_bs_roformer_ep_317_sdr_12.9755.ckpt
+      use_karaoke:
+        description: Keep lead vocal only (can drop backing vocals and soft lines)
+        type: boolean
+        default: false
+      dereverb:
+        description: Remove reverb and echo from the cleaned vocal
+        type: boolean
+        default: true
+      dereverb_model:
+        description: De-reverb and de-echo model
+        default: dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
+      overlap:
+        description: Overlap 2-8 (lower is faster, higher is better quality)
+        default: "2"
+      instrumental_format:
+        description: Instrumental file format
+        type: choice
+        options:
+          - opus
+          - flac
+        default: opus
 env:
-  GH_TOKEN: ${{ github.token }}
+  VOCAL_MODEL: ${{ inputs.vocal_model }}
+  KARAOKE_MODEL: mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
+  DEREVERB_MODEL: ${{ inputs.dereverb_model }}
 jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build song list
+        id: list
+        run: |
+          python3 - <<'EOF'
+          import os, json
+          dirs = [d for d in os.listdir(".") if d.lower() == "tobeseparate" and os.path.isdir(d)]
+          if not dirs:
+              raise SystemExit("Folder ToBeSeparate not found in the repo root")
+          d = dirs[0]
+          items, seen = [], set()
+          txts = [f for f in os.listdir(d) if f.lower() == "tobeseparate.txt"]
+          if txts:
+              for line in open(os.path.join(d, txts[0]), encoding="utf-8"):
+                  s = line.strip()
+                  if s and not s.startswith("#") and s not in seen:
+                      seen.add(s)
+                      items.append({"kind": "url", "value": s})
+          exts = {".mp3", ".m4a", ".wav", ".flac", ".opus", ".ogg", ".webm", ".aac", ".mp4", ".mkv"}
+          for f in sorted(os.listdir(d)):
+              p = os.path.join(d, f)
+              if os.path.isfile(p) and os.path.splitext(f)[1].lower() in exts:
+                  items.append({"kind": "file", "value": p})
+          if not items:
+              raise SystemExit("No links or audio files found")
+          for i, it in enumerate(items):
+              it["idx"] = i
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write("matrix=" + json.dumps({"include": items}) + "\n")
+          print(len(items), "songs")
+          EOF
   setup:
     runs-on: ubuntu-22.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        id: py
         with:
-          python-version: "3.10"
-      - name: Restore setup cache
+          python-version: "3.11"
+      - name: Restore cache
         id: cache
         uses: actions/cache@v4
         with:
           path: |
             venv
-            rvc
-            !rvc/assets/weights
-          key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
-      - name: Setup RVC (first run only)
+            models
+          key: sep-env-v1-${{ runner.os }}
+      - name: Build environment
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           python -m venv venv
           . venv/bin/activate
-          python -m pip install pip==24.0 wheel "setuptools<70"
-          git clone --depth 1 https://github.com/fumiama/Retrieval-based-Voice-Conversion-WebUI.git rvc
-          cd rvc
-          pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements/main.txt
-          pip install "numpy==1.26.4"
-          printf 'weight_root=assets/weights\nrmvpe_root=assets/rmvpe\nindex_root=logs\noutside_index_root=assets/indices\nweight_uvr5_root=assets/uvr5_weights\n' > .env
-          mkdir -p assets/hubert assets/rmvpe assets/weights
-          B=https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main
-          curl -fL $B/hubert_base.pt -o assets/hubert/hubert_base.pt
-          curl -fL $B/rmvpe.pt -o assets/rmvpe/rmvpe.pt
-          curl -fL $B/rmvpe.onnx -o assets/rmvpe/rmvpe.onnx || true
-  split:
-    needs: setup
-    runs-on: ubuntu-22.04
-    outputs:
-      matrix: ${{ steps.split.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        id: py
-        with:
-          python-version: "3.10"
-      - name: Restore setup cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            venv
-            rvc
-            !rvc/assets/weights
-          key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
-          fail-on-cache-miss: true
-      - name: Tools
-        run: |
-          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
-      - name: Split audio
-        id: split
-        env:
-          TEST_SECONDS: ${{ inputs.test_seconds }}
-        run: |
-          F=$(find TobeConvert -maxdepth 1 -type f ! -name '.gitkeep' | head -1)
-          if [ -z "$F" ]; then echo "TobeConvert is empty"; exit 1; fi
-          echo "input: $F"
-          ffmpeg -y -loglevel error -i "$F" -ac 1 -ar 48000 in.wav
-          SRC_NAME="$(basename "$F")" python - <<'EOF'
-          import os, re, json, math
-          import numpy as np, soundfile as sf
-          x, sr = sf.read("in.wav")
-          if x.ndim > 1:
-              x = x.mean(1)
-          lim = int(os.environ.get("TEST_SECONDS", "0") or 0)
-          if lim:
-              x = x[: lim * sr]
-          target, win, search = 20 * sr, int(0.05 * sr), 3 * sr
-          cuts, pos = [0], 0
-          while len(x) - pos > target + search:
-              lo, hi = pos + target - search, pos + target + search
-              cs = np.cumsum(x[lo:hi] ** 2)
-              e = cs[win:] - cs[:-win]
-              cut = lo + int(np.argmin(e)) + win // 2
-              cuts.append(cut)
-              pos = cut
-          cuts.append(len(x))
-          os.makedirs("chunks", exist_ok=True)
-          chunks = []
-          for i in range(len(cuts) - 1):
-              name = f"c{i:03d}.wav"
-              seg = x[cuts[i]:cuts[i + 1]]
-              sf.write(f"chunks/{name}", seg, sr, subtype="PCM_16")
-              chunks.append({"name": name, "n": int(len(seg))})
-          stem = os.path.splitext(os.environ["SRC_NAME"])[0]
-          title = re.sub(r"[^\w .-]", "", stem)
-          title = re.sub(r"\s+", " ", title).strip()[:80].strip(" ._-") or "song"
-          json.dump({"sr": int(sr), "title": title, "chunks": chunks}, open("chunks/manifest.json", "w"))
-          per = math.ceil(len(chunks) / 12)
-          groups = []
-          for g in range(0, len(chunks), per):
-              part = chunks[g:g + per]
-              groups.append({"group": len(groups), "files": " ".join(c["name"] for c in part)})
-          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
-              o.write("matrix=" + json.dumps({"include": groups}) + "\n")
-          print(len(chunks), "chunks in", len(groups), "jobs")
+          pip install --upgrade pip
+          pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install "audio-separator[cpu]" "yt-dlp[default]"
+          mkdir -p models
+          MODELS="$GITHUB_WORKSPACE/models" python - <<'EOF'
+          import os
+          from audio_separator.separator import Separator
+          s = Separator(model_file_dir=os.environ["MODELS"], output_dir="/tmp/x")
+          for m in [os.environ["VOCAL_MODEL"], os.environ["KARAOKE_MODEL"], os.environ["DEREVERB_MODEL"]]:
+              s.load_model(model_filename=m)
+              print("ready", m)
           EOF
-      - uses: actions/upload-artifact@v4
-        with:
-          name: chunks
-          path: chunks/
-          retention-days: 1
-          overwrite: true
-          compression-level: 0
-  convert:
-    needs: split
-    name: chunks ${{ matrix.group }}
+  separate:
+    needs: [prepare, setup]
+    name: song ${{ matrix.idx }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: 12
-      matrix: ${{ fromJson(needs.split.outputs.matrix) }}
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        id: py
         with:
-          python-version: "3.10"
-      - name: Restore setup cache
+          python-version: "3.11"
+      - name: Restore cache
         uses: actions/cache/restore@v4
         with:
           path: |
             venv
-            rvc
-            !rvc/assets/weights
-          key: rvc-env-v1-${{ runner.os }}-${{ steps.py.outputs.python-version }}
+            models
+          key: sep-env-v1-${{ runner.os }}
           fail-on-cache-miss: true
       - name: Tools
         run: |
-          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          sudo apt-get update && sudo apt-get install -y ffmpeg
           echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
-      - uses: actions/download-artifact@v4
-        with:
-          name: chunks
-          path: chunks
-      - name: Pull model from release
+          venv/bin/pip install -U "yt-dlp[default]"
+      - name: Get audio
         env:
-          MODEL: ${{ inputs.model_name }}
+          KIND: ${{ matrix.kind }}
+          VALUE: ${{ matrix.value }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          IDX: ${{ matrix.idx }}
         run: |
-          mkdir -p models_dl rvc/assets/weights outchunks
-          gh release download "model-$MODEL" --pattern "*.pth" --pattern "*.index" --dir models_dl
-          cp "models_dl/$MODEL.pth" "rvc/assets/weights/$MODEL.pth"
-          ls -lh models_dl
-      - name: Convert chunks
-        env:
-          MODEL: ${{ inputs.model_name }}
-          PITCH: ${{ inputs.pitch }}
-          FILES: ${{ matrix.files }}
-          weight_root: assets/weights
-          rmvpe_root: assets/rmvpe
-          index_root: logs
-          outside_index_root: assets/indices
-          weight_uvr5_root: assets/uvr5_weights
-        run: |
-          IDX=""
-          RATE=0
-          if [ -f "models_dl/$MODEL.index" ]; then IDX="$GITHUB_WORKSPACE/models_dl/$MODEL.index"; RATE="${{ inputs.index_rate }}"; fi
-          export IDX RATE SRC_DIR="$GITHUB_WORKSPACE/chunks" DST_DIR="$GITHUB_WORKSPACE/outchunks"
-          cat > convert_group.py <<'EOF'
-          import os, sys, traceback
-          sys.path.insert(0, os.getcwd())
-          sys.argv = sys.argv[:1]
-          from dotenv import load_dotenv
-          from scipy.io import wavfile
-          try:
-              from configs import Config
-          except ImportError:
-              from configs.config import Config
-          try:
-              from infer.modules.vc import VC
-          except ImportError:
-              from infer.modules.vc.modules import VC
-          load_dotenv()
-          model = os.environ["MODEL"] + ".pth"
-          pitch = int(os.environ["PITCH"])
-          index = os.environ.get("IDX", "")
-          rate = float(os.environ.get("RATE", "0"))
-          src, dst = os.environ["SRC_DIR"], os.environ["DST_DIR"]
-          files = os.environ["FILES"].split()
-          config = Config()
-          config.device = "cpu"
-          config.is_half = False
-          vc = VC(config)
-          vc.get_vc(model)
-          for name in files:
-              try:
-                  res = vc.vc_single(0, os.path.join(src, name), pitch, None, "rmvpe", index, None, rate, 3, 0, 0.25, 0.33)
-                  sr, audio = res[1][0], res[1][1]
-                  if audio is None:
-                      raise RuntimeError(str(res[0]))
-                  wavfile.write(os.path.join(dst, name), sr, audio)
-                  print("done", name, flush=True)
-              except Exception:
-                  traceback.print_exc()
-                  print("FAILED", name, flush=True)
-          EOF
-          cd rvc
-          python ../convert_group.py || true
-          S=$(find . -name infer_cli.py | head -1)
-          for f in $FILES; do
-            if [ ! -f "$DST_DIR/$f" ]; then
-              echo "fallback to the CLI for $f using $S"
-              python "$S" --f0up_key "$PITCH" --input_path "$SRC_DIR/$f" --opt_path "$DST_DIR/$f" --model_name "$MODEL.pth" --f0method rmvpe --index_path "$IDX" --index_rate "$RATE" --device cpu --filter_radius 3 --resample_sr 0 --rms_mix_rate 0.25 --protect 0.33 > /dev/null 2>&1 || true
+          mkdir -p work && cd work
+          if [ "$KIND" = "url" ]; then
+            COOK=""
+            if [ -n "$YT_COOKIES" ]; then printf '%s' "$YT_COOKIES" > cookies.txt; COOK="--cookies cookies.txt"; fi
+            ok=0
+            for extra in "" "--js-runtimes node" "--extractor-args youtube:player_client=tv,web_safari"; do
+              if yt-dlp $extra $COOK --no-playlist -f "bestaudio/best" -x --audio-format wav --write-info-json -o "src.%(ext)s" "$VALUE"; then ok=1; break; fi
+            done
+            if [ "$ok" != "1" ]; then
+              echo "Download failed for $VALUE. YouTube may be blocking GitHub. Put the audio file in the folder instead."
+              exit 1
             fi
-          done
-          missing=0
-          for f in $FILES; do
-            if [ -f "$DST_DIR/$f" ]; then echo "ok $f"; else echo "MISSING $f"; missing=1; fi
-          done
-          exit $missing
-      - uses: actions/upload-artifact@v4
-        with:
-          name: out-${{ matrix.group }}
-          path: outchunks/
-          retention-days: 1
-          overwrite: true
-          compression-level: 0
-  join:
-    needs: [split, convert]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-      - name: Install join tools
-        run: pip install numpy scipy soundfile
-      - uses: actions/download-artifact@v4
-        with:
-          name: chunks
-          path: chunks
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: out-*
-          merge-multiple: true
-          path: outchunks
-      - name: Join chunks
-        env:
-          MODEL: ${{ inputs.model_name }}
-        run: |
-          python - <<'EOF'
-          import os, json, math
-          import numpy as np, soundfile as sf
-          from scipy.signal import resample_poly
-          m = json.load(open("chunks/manifest.json"))
-          sr, title = m["sr"], m["title"]
-          M = os.environ["MODEL"]
-          parts, total = [], 0
-          for c in m["chunks"]:
-              p = "outchunks/" + c["name"]
-              if not os.path.exists(p):
-                  raise SystemExit("missing " + p)
-              a, osr = sf.read(p)
-              if a.ndim > 1:
-                  a = a.mean(1)
-              if osr != sr:
-                  g = math.gcd(int(sr), int(osr))
-                  a = resample_poly(a, int(sr) // g, int(osr) // g)
-              n = c["n"]
-              total += n
-              if len(a) < n:
-                  a = np.pad(a, (0, n - len(a)))
-              else:
-                  a = a[:n]
-              parts.append(a)
-          y = np.clip(np.concatenate(parts), -1.0, 1.0)
-          if len(y) != total:
-              raise SystemExit(f"length mismatch {len(y)} vs {total}")
-          os.makedirs("out", exist_ok=True)
-          sf.write(f"out/{title} - {M}.wav", y, sr, subtype="PCM_16")
-          print("sr", sr, "samples", len(y), "= input length")
+            export TITLE=$(python3 -c "import json;print(json.load(open('src.info.json')).get('title',''))")
+          else
+            ffmpeg -y -loglevel error -i "$GITHUB_WORKSPACE/$VALUE" src.wav
+            T=$(basename "$VALUE")
+            export TITLE="${T%.*}"
+          fi
+          SAFE=$(python3 - <<'EOF'
+          import os, re
+          t = re.sub(r"[^\w .-]", "", os.environ.get("TITLE", ""))
+          t = re.sub(r"\s+", " ", t).strip()[:80].strip(" ._-")
+          print(t or "song " + os.environ["IDX"])
           EOF
+          )
+          echo "SAFE=$SAFE" >> $GITHUB_ENV
+          echo "title: $SAFE"
+          ls -lh
+      - name: Separate and clean
+        run: |
+          cd work
+          MD="$GITHUB_WORKSPACE/models"
+          OV="${{ inputs.overlap }}"
+          KARAOKE="${{ inputs.use_karaoke }}"
+          DEREV="${{ inputs.dereverb }}"
+          cat > pick.py <<'EOF'
+          import sys, os
+          d, mode = sys.argv[1], sys.argv[2]
+          files = sorted(os.listdir(d))
+          def find(pred):
+              for f in files:
+                  if pred(f.lower()):
+                      return f
+          if mode == "vocals":
+              r = find(lambda n: "(vocals)" in n)
+          elif mode == "inst":
+              r = (find(lambda n: "(instrumental)" in n) or find(lambda n: "(other)" in n)
+                   or find(lambda n: "(no vocals)" in n or "(no_vocals)" in n))
+          else:
+              r = find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+          if not r:
+              print("stem not found in " + d + ": " + ", ".join(files), file=sys.stderr)
+              sys.exit(1)
+          print(os.path.join(d, r))
+          EOF
+          echo "pass 1: vocal split with $VOCAL_MODEL"
+          audio-separator src.wav -m "$VOCAL_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p1 --output_format WAV
+          cp "$(python3 pick.py p1 vocals)" raw.wav
+          cp "$(python3 pick.py p1 inst)" inst.wav
+          cp raw.wav final_in.wav
+          if [ "$KARAOKE" = "true" ]; then
+            echo "pass 2: lead vocal only"
+            audio-separator raw.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p2 --output_format WAV
+            cp "$(python3 pick.py p2 vocals)" final_in.wav
+          fi
+          cp final_in.wav clean.wav
+          if [ "$DEREV" = "true" ]; then
+            echo "pass 3: de-reverb and de-echo"
+            audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p3 --output_format WAV
+            cp "$(python3 pick.py p3 dry)" clean.wav
+          fi
+          mkdir -p out
+          if [ "$KARAOKE" = "true" ] || [ "$DEREV" = "true" ]; then
+            ffmpeg -y -loglevel error -i raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal raw.flac"
+            ffmpeg -y -loglevel error -i clean.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          else
+            ffmpeg -y -loglevel error -i raw.wav -c:a flac -compression_level 8 "out/$SAFE vocal.flac"
+          fi
+          if [ "${{ inputs.instrumental_format }}" = "flac" ]; then
+            ffmpeg -y -loglevel error -i inst.wav -c:a flac -compression_level 8 "out/$SAFE instrumental.flac"
+          else
+            ffmpeg -y -loglevel error -i inst.wav -c:a libopus -b:a 192k "out/$SAFE instrumental.opus"
+          fi
+          ls -lh out
       - uses: actions/upload-artifact@v4
         with:
-          name: ai-vocal
-          path: out/
+          name: ${{ matrix.idx }} - ${{ env.SAFE }}
+          path: work/out/
           retention-days: 1
-          overwrite: true
+          compression-level: 0
