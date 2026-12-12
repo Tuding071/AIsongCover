@@ -16,23 +16,32 @@ on:
           - Kim_Vocal_2.onnx
         default: model_bs_roformer_ep_317_sdr_12.9755.ckpt
       use_karaoke:
-        description: Keep lead vocal only (can drop backing vocals and soft lines)
+        description: Keep lead vocal only (remove backing vocals)
         type: boolean
-        default: false
+        default: true
+      karaoke_model:
+        description: Karaoke model (lead vs backing vocals)
+        type: choice
+        options:
+          - mel_band_roformer_karaoke_becruily.ckpt
+          - mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
+        default: mel_band_roformer_karaoke_becruily.ckpt
       dereverb:
         description: Remove reverb and echo from the cleaned vocal
         type: boolean
         default: true
       dereverb_model:
-        description: De-reverb and de-echo model
+        description: De-reverb model
         type: choice
         options:
+          - dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
+          - dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt
           - dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
           - dereverb-echo_mel_band_roformer_sdr_10.0169.ckpt
           - deverb_bs_roformer_8_384dim_10depth.ckpt
           - MDX23C-De-Reverb-aufr33-jarredou.ckpt
           - UVR-DeEcho-DeReverb.pth
-        default: dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt
+        default: dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt
       overlap:
         description: Overlap 2-8 (lower is faster, higher is better quality)
         default: "2"
@@ -55,7 +64,7 @@ on:
         default: "4"
 env:
   VOCAL_MODEL: ${{ inputs.vocal_model }}
-  KARAOKE_MODEL: mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt
+  KARAOKE_MODEL: ${{ inputs.karaoke_model }}
   DEREVERB_MODEL: ${{ inputs.dereverb_model }}
 jobs:
   prepare:
@@ -119,6 +128,17 @@ jobs:
           pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install "audio-separator[cpu]" "yt-dlp[default]"
           mkdir -p models
+      - name: Restore models cache
+        id: mcache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: sep-models-v2-${{ inputs.vocal_model }}-${{ inputs.karaoke_model }}-${{ inputs.dereverb_model }}
+      - name: Download models
+        if: steps.mcache.outputs.cache-hit != 'true'
+        run: |
+          . venv/bin/activate
+          mkdir -p models
           MODELS="$GITHUB_WORKSPACE/models" python - <<'EOF'
           import os
           from audio_separator.separator import Separator
@@ -127,6 +147,7 @@ jobs:
               s.load_model(model_filename=m)
               print("ready", m)
           EOF
+          ls -lh models
 
   # ---------- normal mode: one job per song ----------
   separate:
@@ -152,6 +173,11 @@ jobs:
             models
           key: sep-env-v1-${{ runner.os }}
           fail-on-cache-miss: true
+      - name: Restore models cache
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: sep-models-v2-${{ inputs.vocal_model }}-${{ inputs.karaoke_model }}-${{ inputs.dereverb_model }}
       - name: Tools
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -208,12 +234,13 @@ jobs:
                   if pred(f.lower()):
                       return f
           if mode == "vocals":
-              r = find(lambda n: "(vocals)" in n)
+              r = find(lambda n: "(vocals)" in n) or find(lambda n: "(lead)" in n or "(lead vocals)" in n)
           elif mode == "inst":
               r = (find(lambda n: "(instrumental)" in n) or find(lambda n: "(other)" in n)
                    or find(lambda n: "(no vocals)" in n or "(no_vocals)" in n))
           else:
-              r = find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+              r = (find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+                   or find(lambda n: "(no_reverb)" in n))
           if not r:
               print("stem not found in " + d + ": " + ", ".join(files), file=sys.stderr)
               sys.exit(1)
@@ -225,13 +252,13 @@ jobs:
           cp "$(python3 pick.py p1 inst)" inst.wav
           cp raw.wav final_in.wav
           if [ "$KARAOKE" = "true" ]; then
-            echo "pass 2: lead vocal only"
+            echo "pass 2: lead vocal only with $KARAOKE_MODEL"
             audio-separator raw.wav -m "$KARAOKE_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p2 --output_format WAV
             cp "$(python3 pick.py p2 vocals)" final_in.wav
           fi
           cp final_in.wav clean.wav
           if [ "$DEREV" = "true" ]; then
-            echo "pass 3: de-reverb and de-echo"
+            echo "pass 3: de-reverb with $DEREVERB_MODEL"
             audio-separator final_in.wav -m "$DEREVERB_MODEL" --model_file_dir "$MD" --mdxc_overlap "$OV" --output_dir p3 --output_format WAV
             cp "$(python3 pick.py p3 dry)" clean.wav
           fi
@@ -428,6 +455,11 @@ jobs:
             models
           key: sep-env-v1-${{ runner.os }}
           fail-on-cache-miss: true
+      - name: Restore models cache
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: sep-models-v2-${{ inputs.vocal_model }}-${{ inputs.karaoke_model }}-${{ inputs.dereverb_model }}
       - name: Tools
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -455,12 +487,13 @@ jobs:
                   if pred(f.lower()):
                       return f
           if mode == "vocals":
-              r = find(lambda n: "(vocals)" in n)
+              r = find(lambda n: "(vocals)" in n) or find(lambda n: "(lead)" in n or "(lead vocals)" in n)
           elif mode == "inst":
               r = (find(lambda n: "(instrumental)" in n) or find(lambda n: "(other)" in n)
                    or find(lambda n: "(no vocals)" in n or "(no_vocals)" in n))
           else:
-              r = find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+              r = (find(lambda n: "(dry)" in n) or find(lambda n: "(no reverb)" in n or "(noreverb)" in n)
+                   or find(lambda n: "(no_reverb)" in n))
           if not r:
               print("stem not found in " + d + ": " + ", ".join(files), file=sys.stderr)
               sys.exit(1)
