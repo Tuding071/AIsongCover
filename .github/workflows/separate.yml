@@ -137,6 +137,7 @@ jobs:
       - name: Download models
         if: steps.mcache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
           . venv/bin/activate
           mkdir -p models
           MODELS="$GITHUB_WORKSPACE/models" python - <<'EOF'
@@ -402,6 +403,7 @@ jobs:
           name: plan-${{ matrix.idx }}
           path: work/planout/
           retention-days: 1
+          compression-level: 0
   collect:
     if: ${{ !cancelled() && inputs.parallel_split }}
     needs: fetch
