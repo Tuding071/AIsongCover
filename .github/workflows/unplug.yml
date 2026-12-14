@@ -1,4 +1,4 @@
-name: Unplug
+name: Unplug A
 on:
   workflow_dispatch:
 jobs:
@@ -20,9 +20,11 @@ jobs:
           exts = {".mp3", ".m4a", ".wav", ".flac", ".opus", ".ogg", ".webm", ".aac", ".mp4", ".mkv"}
           files = sorted(os.listdir(d))
           lower = {f.lower(): f for f in files}
-          DEFAULTS = {"beats_per_bar": "4", "beat_mode": "auto", "piano_mode": "once", "drum_level": "1.0",
-                      "pad_level": "1.0", "reverb": "1.0", "loudness_offset": "-3",
-                      "output_format": "flac", "save_stems": "false"}
+          DEFAULTS = {"stem_model": "BS-Roformer-SW.ckpt", "overlap": "2", "drums_level": "0.45",
+                      "bass_level": "1.0", "piano_level": "1.0", "guitar_level": "0.0",
+                      "other_level": "0.0", "ambient_level": "0.5", "shimmer": "false",
+                      "reverb": "1.0", "loudness_offset": "-3", "output_format": "flac",
+                      "save_stems": "false"}
 
           def read_settings(path, base):
               s = dict(base)
@@ -37,7 +39,7 @@ jobs:
                           s[k] = v
               return s
 
-          def num(v, default, lo=0.0, hi=1000.0):
+          def num(v, default, lo=0.0, hi=4.0):
               try:
                   x = float(v)
                   return x if lo <= x <= hi else float(default)
@@ -45,16 +47,18 @@ jobs:
                   return float(default)
 
           def clean(s):
-              bpb = int(num(s["beats_per_bar"], 4, 2, 12))
-              mode = s["beat_mode"].lower()
-              pmode = s["piano_mode"].lower()
+              model = s["stem_model"]
               fmt = s["output_format"].lower()
               return {
-                  "bpb": str(bpb),
-                  "beat_mode": mode if mode in ("auto", "halve", "double") else "auto",
-                  "piano_mode": pmode if pmode in ("once", "bar") else "once",
-                  "drum": str(num(s["drum_level"], 1.0)),
-                  "pad": str(num(s["pad_level"], 1.0)),
+                  "model": model if model in ("BS-Roformer-SW.ckpt", "htdemucs_6s.yaml") else "BS-Roformer-SW.ckpt",
+                  "overlap": str(int(num(s["overlap"], 2, 2, 8))),
+                  "drums": str(num(s["drums_level"], 0.45)),
+                  "bass": str(num(s["bass_level"], 1.0)),
+                  "piano": str(num(s["piano_level"], 1.0)),
+                  "guitar": str(num(s["guitar_level"], 0.0)),
+                  "other": str(num(s["other_level"], 0.0)),
+                  "ambient": str(num(s["ambient_level"], 0.5)),
+                  "shimmer": "true" if s["shimmer"].lower() in ("true", "yes", "1", "on") else "false",
                   "reverb": str(num(s["reverb"], 1.0)),
                   "offset": str(num(s["loudness_offset"], -3, -30, 10)),
                   "fmt": fmt if fmt in ("flac", "opus") else "flac",
@@ -67,13 +71,11 @@ jobs:
               stem, ext = os.path.splitext(f)
               if ext.lower() not in exts:
                   continue
-              chords = lower.get((stem + ".chords.txt").lower(), "")
               own = lower.get((stem + ".settings.txt").lower(), "")
               cfg = clean(read_settings(os.path.join(d, own) if own else "", general))
               title = re.sub(r"[^\w .-]", "", stem)
               title = re.sub(r"\s+", " ", title).strip()[:80].strip(" ._-") or "song"
-              item = {"idx": len(items), "file": os.path.join(d, f),
-                      "chords": os.path.join(d, chords) if chords else "", "title": title}
+              item = {"idx": len(items), "file": os.path.join(d, f), "title": title}
               item.update(cfg)
               items.append(item)
               print(title, cfg)
@@ -87,7 +89,7 @@ jobs:
     needs: prepare
     name: song ${{ matrix.idx }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -97,277 +99,124 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Restore cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            venv
+            models
+          key: sep-env-v1-${{ runner.os }}
       - name: Install tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fluidsynth fluid-soundfont-gm
-          ls /usr/share/sounds/sf2
-          python -m pip install --upgrade pip "setuptools<81" wheel
-          pip install numpy scipy soundfile librosa pretty_midi pedalboard pyloudnorm
-      - name: Write the script
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          if ! venv/bin/python -c "import audio_separator" 2>/dev/null; then
+            rm -rf venv
+            python -m venv venv
+            . venv/bin/activate
+            pip install --upgrade pip
+            pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+            pip install "audio-separator[cpu]"
+          fi
+          . venv/bin/activate
+          pip install pedalboard pyloudnorm
+          mkdir -p models
+          echo "$GITHUB_WORKSPACE/venv/bin" >> $GITHUB_PATH
+      - name: Split into instruments
+        env:
+          FILE: ${{ matrix.file }}
+          MODEL: ${{ matrix.model }}
+          OVERLAP: ${{ matrix.overlap }}
         run: |
-          cat > unplug.py <<'EOF'
-          import os, re, glob, subprocess
-          import numpy as np, soundfile as sf, librosa, pretty_midi, pyloudnorm as pyln
-          from pedalboard import Pedalboard, Reverb, Compressor, HighpassFilter, LowpassFilter, Gain, Limiter
+          ffmpeg -y -loglevel error -i "$FILE" -ac 2 -ar 44100 orig.wav
+          audio-separator orig.wav -m "$MODEL" --model_file_dir "$GITHUB_WORKSPACE/models" --mdxc_overlap "$OVERLAP" --normalization 1.0 --output_dir stems --output_format WAV
+          ls -lh stems
+      - name: Write the mixer
+        run: |
+          cat > mix.py <<'EOF'
+          import os, glob, math
+          import numpy as np, soundfile as sf, pyloudnorm as pyln
+          from scipy.signal import resample_poly
+          from pedalboard import Pedalboard, Reverb, Compressor, HighpassFilter, LowpassFilter, Gain, Limiter, PitchShift
 
-          TITLE = os.environ["TITLE"]
-          BPB = int(os.environ.get("BPB", "4"))
-          BEAT_MODE = os.environ.get("BEAT_MODE", "auto")
-          PIANO_MODE = os.environ.get("PIANO_MODE", "once")
-          DRUM = float(os.environ.get("DRUM_LEVEL", "1"))
-          PAD = float(os.environ.get("PAD_LEVEL", "1"))
-          REV = float(os.environ.get("REVERB", "1"))
-          OFFSET = float(os.environ.get("LOUD_OFFSET", "-3"))
-          STEMS = os.environ.get("STEMS", "false") == "true"
-          CHORDS = os.environ.get("CHORDS", "")
           SR = 44100
-          SF2 = "/usr/share/sounds/sf2/FluidR3_GM.sf2"
-          if not os.path.exists(SF2):
-              found = sorted(glob.glob("/usr/share/sounds/sf2/*.sf2"))
-              if not found:
-                  raise SystemExit("no soundfont found")
-              SF2 = found[0]
-          rng = np.random.default_rng(7)
+
+          def env(k, d):
+              return float(os.environ.get(k, d))
+
+          DRUMS, BASS, PIANO = env("DRUMS", "0.45"), env("BASS", "1"), env("PIANO", "1")
+          GUITAR, OTHER, AMB = env("GUITAR", "0"), env("OTHER", "0"), env("AMBIENT", "0.5")
+          REV, OFFSET = env("REVERB", "1"), env("LOUD_OFFSET", "-3")
+          SHIMMER = os.environ.get("SHIMMER", "false") == "true"
+          STEMS = os.environ.get("STEMS", "false") == "true"
 
           orig, _ = sf.read("orig.wav", always_2d=True)
           N = len(orig)
-          dur = N / SR
-          mono = orig.mean(1)
-          SRA, HOP = 22050, 512
-          y = librosa.resample(mono, orig_sr=SR, target_sr=SRA)
-          yh, yp = librosa.effects.hpss(y)
-          oenv = librosa.onset.onset_strength(y=yp, sr=SRA, hop_length=HOP)
-          tempo, beats = librosa.beat.beat_track(onset_envelope=oenv, sr=SRA, hop_length=HOP, trim=False)
-          beats = np.asarray(beats)
-          if len(beats) < 8:
-              raise SystemExit("could not find a steady beat in this song")
-          iv0 = float(np.median(np.diff(librosa.frames_to_time(beats, sr=SRA, hop_length=HOP))))
-          if BEAT_MODE == "halve" or (BEAT_MODE == "auto" and 60.0 / iv0 > 112):
-              a, b = beats[0::2], beats[1::2]
-              beats = a if oenv[a].mean() >= oenv[b].mean() else b
-          elif BEAT_MODE == "double":
-              mid = (beats[:-1] + beats[1:]) // 2
-              beats = np.sort(np.concatenate([beats, mid]))
-          bt = librosa.frames_to_time(beats, sr=SRA, hop_length=HOP)
-          nb = len(bt)
-          iv = float(np.median(np.diff(bt)))
-          print("tempo %.1f bpm, %d beats" % (60.0 / iv, nb))
 
-          def btime(i):
-              return float(bt[i]) if i < nb else float(bt[-1] + (i - nb + 1) * iv)
+          def pick(stem):
+              for f in sorted(glob.glob("stems/*.wav")):
+                  if "(%s)" % stem in os.path.basename(f).lower():
+                      return f
+              return None
 
-          rms = []
-          for i in range(nb):
-              s = int(bt[i] * SRA)
-              e = int((bt[i + 1] if i + 1 < nb else dur) * SRA)
-              seg = y[s:max(e, s + 1)]
-              rms.append(float(np.sqrt(np.mean(seg ** 2) + 1e-12)))
-          rms = np.array(rms)
-          dyn = np.clip(rms / (np.median(rms) + 1e-9), 0.7, 1.25)
-          dyn = np.convolve(dyn, np.ones(5) / 5.0, mode="same")
-
-          NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-          FLAT = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#", "Cb": "B", "Fb": "E"}
-          QUAL = {"": [0, 4, 7], "maj": [0, 4, 7], "m": [0, 3, 7], "min": [0, 3, 7], "7": [0, 4, 7, 10],
-                  "maj7": [0, 4, 7, 11], "M7": [0, 4, 7, 11], "m7": [0, 3, 7, 10], "min7": [0, 3, 7, 10],
-                  "sus4": [0, 5, 7], "sus2": [0, 2, 7], "dim": [0, 3, 6], "aug": [0, 4, 8],
-                  "6": [0, 4, 7, 9], "add9": [0, 4, 7, 14], "9": [0, 4, 7, 10, 14]}
-
-          def pc(n):
-              return NAMES.index(FLAT.get(n, n))
-
-          def parse_chord(s):
-              m = re.match(r"^([A-G][#b]?)([A-Za-z0-9]*)(?:/([A-G][#b]?))?$", s.strip())
-              if not m or m.group(2) not in QUAL:
-                  return None
-              return (pc(m.group(1)), list(QUAL[m.group(2)]), pc(m.group(3)) if m.group(3) else None, s.strip())
-
-          segs = []
-          if CHORDS and os.path.exists(CHORDS):
-              rows = []
-              for line in open(CHORDS, encoding="utf-8"):
-                  line = line.strip()
-                  if not line or line.startswith(("#", ";")):
-                      continue
-                  parts = re.split(r"[\s,;]+", line)
-                  if len(parts) < 3:
-                      continue
-                  try:
-                      t0 = float(parts[0])
-                  except ValueError:
-                      continue
-                  ch = parse_chord(parts[-1])
-                  if ch:
-                      rows.append((t0, ch))
-              rows.sort(key=lambda r: r[0])
-              if not rows:
-                  raise SystemExit("no valid chords in the chords file")
-              idxs = [int(np.argmin(np.abs(bt - r[0]))) for r in rows]
-              for j, (t0, ch) in enumerate(rows):
-                  i0 = idxs[j]
-                  i1 = idxs[j + 1] if j + 1 < len(rows) else nb
-                  if i1 > i0:
-                      segs.append((i0, i1, ch))
-              print("using your chords file,", len(segs), "chords")
-          else:
-              tuning = librosa.estimate_tuning(y=yh, sr=SRA)
-              chroma = librosa.feature.chroma_cqt(y=yh, sr=SRA, hop_length=HOP, tuning=tuning)
-              cs = librosa.util.sync(chroma, beats, aggregate=np.mean)[:, 1:]
-              cs = cs / (np.linalg.norm(cs, axis=0, keepdims=True) + 1e-9)
-              T, labs = [], []
-              for r in range(12):
-                  t = np.zeros(12)
-                  t[r], t[(r + 4) % 12], t[(r + 7) % 12] = 1.0, 0.8, 0.9
-                  T.append(t)
-                  labs.append((r, [0, 4, 7], ""))
-              for r in range(12):
-                  t = np.zeros(12)
-                  t[r], t[(r + 3) % 12], t[(r + 7) % 12] = 1.0, 0.8, 0.9
-                  T.append(t)
-                  labs.append((r, [0, 3, 7], "m"))
-              T = np.array(T)
-              T = T / np.linalg.norm(T, axis=1, keepdims=True)
-              prob = np.exp(8.0 * (T @ cs))
-              prob = prob / prob.sum(axis=0, keepdims=True)
-              path = librosa.sequence.viterbi(prob, librosa.sequence.transition_loop(24, 0.88))
-              runs = []
-              for i, s in enumerate(path):
-                  if runs and runs[-1][2] == s:
-                      runs[-1][1] = i + 1
-                  else:
-                      runs.append([i, i + 1, int(s)])
-              merged = []
-              for r in runs:
-                  if merged and (r[1] - r[0]) < 2:
-                      merged[-1][1] = r[1]
-                  else:
-                      merged.append(r)
-              if len(merged) > 1 and merged[0][1] - merged[0][0] < 2:
-                  merged[1][0] = merged[0][0]
-                  merged.pop(0)
-              for a0, a1, s in merged:
-                  r, ivs, q = labs[s]
-                  segs.append((a0, a1, (r, ivs, None, NAMES[r] + q)))
-              print("detected", len(segs), "chords")
-
-          os.makedirs("out", exist_ok=True)
-          with open("chords.txt", "w") as f:
-              for a0, a1, ch in segs:
-                  f.write("%.3f\t%.3f\t%s\n" % (btime(a0), dur if a1 >= nb else btime(a1), ch[3]))
-
-          counts = np.zeros(BPB)
-          for a0, a1, ch in segs[1:]:
-              counts[a0 % BPB] += 1
-          phase = int(np.argmax(counts)) if counts.sum() >= 3 else 0
-          print("bar start on beat index", phase, "of", BPB)
-
-          piano = pretty_midi.Instrument(program=0, name="piano")
-          amb = pretty_midi.Instrument(program=0, name="ambient piano")
-          bass = pretty_midi.Instrument(program=33, name="bass guitar")
-          drums = pretty_midi.Instrument(program=40, is_drum=True, name="drums")
-
-          def jit(sd=0.006):
-              return float(np.clip(rng.normal(0, sd), -0.015, 0.015))
-
-          def addn(inst, pitch, t, d, v):
-              if d < 0.05:
-                  return
-              t = max(0.0, t + jit())
-              vel = int(np.clip(v + rng.integers(-4, 5), 1, 127))
-              inst.notes.append(pretty_midi.Note(velocity=vel, pitch=int(pitch), start=t, end=t + d))
-
-          for s0, s1, ch in segs:
-              root, ivs, bass_pc, _ = ch
-              ivs = [i % 12 if i >= 12 else i for i in ivs]
-              while len(ivs) < 3:
-                  ivs.append(ivs[-1] + 5)
-              seg_end = dur if s1 >= nb else btime(s1)
-              rp = 60 + root
-              if rp > 66:
-                  rp -= 12
-              block = [rp - 12] + [rp + i for i in ivs[:4]]
-              if PAD > 0 and seg_end - btime(s0) >= 1.5:
-                  for off in (0, ivs[1], ivs[2]):
-                      addn(amb, 72 + root + off, btime(s0), min(seg_end - btime(s0) + 1.0, 9.0), 30 * dyn[s0])
-              bp = 31 + ((root if bass_pc is None else bass_pc) - 7) % 12
-              for bi in range(s0, s1):
-                  k = (bi - phase) % BPB
-                  t0, t1 = btime(bi), btime(bi + 1)
-                  if bi == s0 or (PIANO_MODE == "bar" and k == 0):
-                      if PIANO_MODE == "bar":
-                          eb = min(s1, bi + (BPB - k))
-                          hold = (dur if eb >= nb else btime(eb)) - t0
-                      else:
-                          hold = seg_end - t0
-                      hold = float(np.clip(hold, 0.3, 8.0))
-                      for j, p in enumerate(block):
-                          addn(piano, p, t0 + 0.012 * j, hold, (40 + (6 if k == 0 else 0)) * dyn[bi])
-                  if k == 0 or bi == s0:
-                      addn(bass, bp, t0, min((t1 - t0) * 1.8, seg_end - t0), 62 * dyn[bi])
-                  elif BPB >= 4 and k == BPB // 2:
-                      fp = bp + 7 if bp + 7 <= 46 else bp - 5
-                      addn(bass, fp, t0, min((t1 - t0) * 1.5, seg_end - t0), 46 * dyn[bi])
-
-          if DRUM > 0:
-              for bi in range(segs[0][0], nb):
-                  k = (bi - phase) % BPB
-                  t0 = btime(bi)
-                  d = float(dyn[bi]) * DRUM
-                  if k == 0:
-                      addn(drums, 36, t0, 0.15, 50 * d)
-                  if BPB == 4:
-                      if k == 2:
-                          addn(drums, 36, t0, 0.15, 34 * d)
-                      if k in (1, 3):
-                          addn(drums, 38, t0, 0.15, 26 * d)
-                  elif BPB == 3:
-                      if k in (1, 2):
-                          addn(drums, 38, t0, 0.15, 20 * d)
-                  elif BPB == 6:
-                      if k == 3:
-                          addn(drums, 38, t0, 0.15, 28 * d)
-
-          bpm_mid = 60.0 / iv
-          pm = pretty_midi.PrettyMIDI(initial_tempo=bpm_mid)
-          pm.instruments.extend([piano, amb, bass] + ([drums] if DRUM > 0 else []))
-          pm.write("out/%s unplugged.mid" % TITLE)
-
-          def render(inst, name):
-              p = pretty_midi.PrettyMIDI(initial_tempo=bpm_mid)
-              q = pretty_midi.Instrument(program=inst.program, is_drum=inst.is_drum, name=inst.name)
-              q.notes = list(inst.notes)
-              q.notes.append(pretty_midi.Note(velocity=1, pitch=36 if inst.is_drum else 60,
-                                              start=max(dur - 0.05, 0.0), end=dur))
-              p.instruments.append(q)
-              p.write(name + ".mid")
-              subprocess.run(["fluidsynth", "-ni", "-g", "0.6", "-r", str(SR), "-F", name + ".wav", SF2, name + ".mid"],
-                             check=True, timeout=900)
-              a, srr = sf.read(name + ".wav", always_2d=True)
+          def load(stem):
+              p = pick(stem)
+              if not p:
+                  print("no", stem, "stem found")
+                  return np.zeros((N, 2))
+              a, sr = sf.read(p, always_2d=True)
+              if sr != SR:
+                  g = math.gcd(SR, int(sr))
+                  a = resample_poly(a, SR // g, int(sr) // g, axis=0)
+              if a.shape[1] == 1:
+                  a = np.repeat(a, 2, axis=1)
               if len(a) < N:
                   a = np.pad(a, ((0, N - len(a)), (0, 0)))
               return a[:N]
 
+          def db(x):
+              return 20 * np.log10(max(x, 1e-6))
+
+          def rms_db(a):
+              return 20 * np.log10(np.sqrt(np.mean(a ** 2)) + 1e-9)
+
           def fx(a, chain):
               return chain(a.T.astype(np.float32), SR).T.astype(np.float64)
 
+          raw = {s: load(s) for s in ("drums", "bass", "piano", "guitar", "other")}
+          for k, v in raw.items():
+              print("%s stem: %.1f dB rms" % (k, rms_db(v)))
+
           parts = {}
-          parts["piano"] = fx(render(piano, "r_piano"), Pedalboard([
-              HighpassFilter(70), Compressor(threshold_db=-24, ratio=2.5),
-              Reverb(room_size=0.42, damping=0.55, wet_level=min(0.16 * REV, 1.0), dry_level=0.9),
-              Gain(gain_db=-3)]))
-          if PAD > 0:
-              parts["ambient"] = fx(render(amb, "r_amb"), Pedalboard([
-                  HighpassFilter(200), LowpassFilter(8000),
-                  Reverb(room_size=0.9, damping=0.45, wet_level=min(0.55 * REV, 1.0), dry_level=0.35),
-                  Gain(gain_db=-9 + 20 * np.log10(PAD))]))
-          parts["bass"] = fx(render(bass, "r_bass"), Pedalboard([
-              LowpassFilter(1200), Compressor(threshold_db=-22, ratio=3),
-              Reverb(room_size=0.2, wet_level=min(0.05 * REV, 1.0)), Gain(gain_db=-4)]))
-          if DRUM > 0:
-              parts["drums"] = fx(render(drums, "r_drums"), Pedalboard([
-                  HighpassFilter(60), Reverb(room_size=0.3, wet_level=min(0.12 * REV, 1.0)),
-                  Gain(gain_db=-8)]))
+          if DRUMS > 0:
+              parts["drums"] = fx(raw["drums"], Pedalboard([
+                  LowpassFilter(6000), Compressor(threshold_db=-20, ratio=2.0),
+                  Reverb(room_size=0.25, wet_level=min(0.08 * REV, 1.0), dry_level=0.95),
+                  Gain(gain_db=db(DRUMS))]))
+          if BASS > 0:
+              parts["bass"] = fx(raw["bass"], Pedalboard([
+                  Compressor(threshold_db=-20, ratio=2.5), Gain(gain_db=db(BASS))]))
+          if PIANO > 0:
+              parts["piano"] = fx(raw["piano"], Pedalboard([
+                  Reverb(room_size=0.4, damping=0.5, wet_level=min(0.14 * REV, 1.0), dry_level=0.9),
+                  Gain(gain_db=db(PIANO))]))
+          if GUITAR > 0:
+              parts["guitar"] = fx(raw["guitar"], Pedalboard([
+                  LowpassFilter(5500),
+                  Reverb(room_size=0.4, wet_level=min(0.15 * REV, 1.0), dry_level=0.9),
+                  Gain(gain_db=db(GUITAR))]))
+          if OTHER > 0:
+              parts["other"] = fx(raw["other"], Pedalboard([
+                  LowpassFilter(5500),
+                  Reverb(room_size=0.5, wet_level=min(0.2 * REV, 1.0), dry_level=0.85),
+                  Gain(gain_db=db(OTHER))]))
+          if AMB > 0:
+              chain = ([PitchShift(semitones=12)] if SHIMMER else []) + [
+                  HighpassFilter(250), LowpassFilter(7000),
+                  Reverb(room_size=0.95, damping=0.4, wet_level=1.0, dry_level=0.0),
+                  Gain(gain_db=-6 + db(AMB))]
+              parts["ambient"] = fx(raw["piano"], Pedalboard(chain))
+          if not parts:
+              raise SystemExit("every level is 0, nothing to mix")
 
           mix = sum(parts.values())
           try:
@@ -378,47 +227,42 @@ jobs:
                   sc = 10 ** (((lo + OFFSET) - lm) / 20.0)
                   mix = mix * sc
                   parts = {k: v * sc for k, v in parts.items()}
-                  print("loudness: original %.1f LUFS, unplugged target %.1f LUFS" % (lo, lo + OFFSET))
+                  print("loudness: original %.1f LUFS, target %.1f LUFS" % (lo, lo + OFFSET))
           except Exception as e:
               print("loudness step skipped:", e)
 
-          fade = np.ones(N)
-          nf = min(int(2.0 * SR), N)
-          fade[-nf:] = np.linspace(1.0, 0.0, nf)
           lim = Pedalboard([Limiter(threshold_db=-1.0)])
-          mix = np.clip(fx(mix * fade[:, None], lim), -1.0, 1.0)
+          mix = np.clip(fx(mix, lim), -1.0, 1.0)
           assert len(mix) == N
           sf.write("final.wav", mix, SR, subtype="PCM_16")
           if STEMS:
               os.makedirs("stems_tmp", exist_ok=True)
               for k, v in parts.items():
-                  sf.write("stems_tmp/%s.wav" % k, np.clip(v * fade[:, None], -1.0, 1.0), SR, subtype="PCM_16")
+                  sf.write("stems_tmp/%s.wav" % k, np.clip(v, -1.0, 1.0), SR, subtype="PCM_16")
           print("done,", N, "samples, same length as the input")
           EOF
-      - name: Unplug
+      - name: Mix
         env:
           TITLE: ${{ matrix.title }}
-          FILE: ${{ matrix.file }}
-          CHORDS: ${{ matrix.chords }}
-          BPB: ${{ matrix.bpb }}
-          BEAT_MODE: ${{ matrix.beat_mode }}
-          PIANO_MODE: ${{ matrix.piano_mode }}
-          DRUM_LEVEL: ${{ matrix.drum }}
-          PAD_LEVEL: ${{ matrix.pad }}
+          DRUMS: ${{ matrix.drums }}
+          BASS: ${{ matrix.bass }}
+          PIANO: ${{ matrix.piano }}
+          GUITAR: ${{ matrix.guitar }}
+          OTHER: ${{ matrix.other }}
+          AMBIENT: ${{ matrix.ambient }}
+          SHIMMER: ${{ matrix.shimmer }}
           REVERB: ${{ matrix.reverb }}
           LOUD_OFFSET: ${{ matrix.offset }}
           STEMS: ${{ matrix.stems }}
           FMT: ${{ matrix.fmt }}
         run: |
-          ffmpeg -y -loglevel error -i "$FILE" -ac 2 -ar 44100 orig.wav
-          python unplug.py
+          python mix.py
           mkdir -p out
           if [ "$FMT" = "opus" ]; then
             ffmpeg -y -loglevel error -i final.wav -c:a libopus -b:a 192k "out/$TITLE unplugged.opus"
           else
             ffmpeg -y -loglevel error -i final.wav -c:a flac -compression_level 8 "out/$TITLE unplugged.flac"
           fi
-          cp chords.txt "out/$TITLE chords.txt"
           if [ "$STEMS" = "true" ] && [ -d stems_tmp ]; then
             for f in stems_tmp/*.wav; do
               n=$(basename "$f" .wav)
