@@ -13,6 +13,13 @@ on:
           - halve
           - double
         default: auto
+      piano_mode:
+        description: Piano plays one chord per chord change, or again at the start of each bar
+        type: choice
+        options:
+          - once
+          - bar
+        default: once
       drum_level:
         description: Drum volume (0 = no drums, 1 = normal)
         default: "1.0"
@@ -102,6 +109,7 @@ jobs:
           TITLE = os.environ["TITLE"]
           BPB = int(os.environ.get("BPB", "4"))
           BEAT_MODE = os.environ.get("BEAT_MODE", "auto")
+          PIANO_MODE = os.environ.get("PIANO_MODE", "once")
           DRUM = float(os.environ.get("DRUM_LEVEL", "1"))
           PAD = float(os.environ.get("PAD_LEVEL", "1"))
           REV = float(os.environ.get("REVERB", "1"))
@@ -264,17 +272,16 @@ jobs:
               vel = int(np.clip(v + rng.integers(-4, 5), 1, 127))
               inst.notes.append(pretty_midi.Note(velocity=vel, pitch=int(pitch), start=t, end=t + d))
 
-          PAT = [0, 2, 1, 2, 3, 2, 1, 2]
           for s0, s1, ch in segs:
               root, ivs, bass_pc, _ = ch
               ivs = [i % 12 if i >= 12 else i for i in ivs]
               while len(ivs) < 3:
                   ivs.append(ivs[-1] + 5)
-              tones = [ivs[0], ivs[1], ivs[2], ivs[3] if len(ivs) > 3 else 12]
               seg_end = dur if s1 >= nb else btime(s1)
               rp = 60 + root
               if rp > 66:
                   rp -= 12
+              block = [rp - 12] + [rp + i for i in ivs[:4]]
               if PAD > 0 and seg_end - btime(s0) >= 1.5:
                   for off in (0, ivs[1], ivs[2]):
                       addn(amb, 72 + root + off, btime(s0), min(seg_end - btime(s0) + 1.0, 9.0), 30 * dyn[s0])
@@ -282,13 +289,16 @@ jobs:
               for bi in range(s0, s1):
                   k = (bi - phase) % BPB
                   t0, t1 = btime(bi), btime(bi + 1)
-                  for h in range(2):
-                      t = t0 + (t1 - t0) * h / 2.0
-                      tone = tones[PAT[(2 * k + h) % len(PAT)]]
-                      v = (38 + (9 if (k == 0 and h == 0) else 0)) * dyn[bi]
-                      addn(piano, rp + tone, t, min((t1 - t0) * 1.2, max(seg_end - t, 0.1)), v)
+                  if bi == s0 or (PIANO_MODE == "bar" and k == 0):
+                      if PIANO_MODE == "bar":
+                          eb = min(s1, bi + (BPB - k))
+                          hold = (dur if eb >= nb else btime(eb)) - t0
+                      else:
+                          hold = seg_end - t0
+                      hold = float(np.clip(hold, 0.3, 8.0))
+                      for j, p in enumerate(block):
+                          addn(piano, p, t0 + 0.012 * j, hold, (40 + (6 if k == 0 else 0)) * dyn[bi])
                   if k == 0 or bi == s0:
-                      addn(piano, 36 + root, t0, min((t1 - t0) * BPB * 0.9, seg_end - t0), 40 * dyn[bi])
                       addn(bass, bp, t0, min((t1 - t0) * 1.8, seg_end - t0), 62 * dyn[bi])
                   elif BPB >= 4 and k == BPB // 2:
                       fp = bp + 7 if bp + 7 <= 46 else bp - 5
@@ -387,6 +397,7 @@ jobs:
           CHORDS: ${{ matrix.chords }}
           BPB: ${{ inputs.beats_per_bar }}
           BEAT_MODE: ${{ inputs.beat_mode }}
+          PIANO_MODE: ${{ inputs.piano_mode }}
           DRUM_LEVEL: ${{ inputs.drum_level }}
           PAD_LEVEL: ${{ inputs.pad_level }}
           REVERB: ${{ inputs.reverb }}
