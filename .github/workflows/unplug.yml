@@ -1,48 +1,6 @@
 name: Unplug
 on:
   workflow_dispatch:
-    inputs:
-      beats_per_bar:
-        description: Beats per bar (4 for most songs, 3 for waltz, 6 for 6/8)
-        default: "4"
-      beat_mode:
-        description: Beat mode (use halve if the beat is detected twice as fast, double if half as fast)
-        type: choice
-        options:
-          - auto
-          - halve
-          - double
-        default: auto
-      piano_mode:
-        description: Piano plays one chord per chord change, or again at the start of each bar
-        type: choice
-        options:
-          - once
-          - bar
-        default: once
-      drum_level:
-        description: Drum volume (0 = no drums, 1 = normal)
-        default: "1.0"
-      pad_level:
-        description: Ambient piano volume (0 = off, 1 = normal)
-        default: "1.0"
-      reverb:
-        description: Reverb amount (1 = normal)
-        default: "1.0"
-      loudness_offset:
-        description: Loudness compared to the original instrumental, in dB
-        default: "-3"
-      output_format:
-        description: Output file format
-        type: choice
-        options:
-          - flac
-          - opus
-        default: flac
-      save_stems:
-        description: Also save separate drums, bass, piano and ambient files
-        type: boolean
-        default: false
 jobs:
   prepare:
     runs-on: ubuntu-22.04
@@ -62,16 +20,63 @@ jobs:
           exts = {".mp3", ".m4a", ".wav", ".flac", ".opus", ".ogg", ".webm", ".aac", ".mp4", ".mkv"}
           files = sorted(os.listdir(d))
           lower = {f.lower(): f for f in files}
+          DEFAULTS = {"beats_per_bar": "4", "beat_mode": "auto", "piano_mode": "once", "drum_level": "1.0",
+                      "pad_level": "1.0", "reverb": "1.0", "loudness_offset": "-3",
+                      "output_format": "flac", "save_stems": "false"}
+
+          def read_settings(path, base):
+              s = dict(base)
+              if path and os.path.exists(path):
+                  for line in open(path, encoding="utf-8"):
+                      line = line.strip()
+                      if not line or line.startswith(("#", ";")) or "=" not in line:
+                          continue
+                      k, v = line.split("=", 1)
+                      k, v = k.strip().lower(), v.strip()
+                      if k in DEFAULTS:
+                          s[k] = v
+              return s
+
+          def num(v, default, lo=0.0, hi=1000.0):
+              try:
+                  x = float(v)
+                  return x if lo <= x <= hi else float(default)
+              except ValueError:
+                  return float(default)
+
+          def clean(s):
+              bpb = int(num(s["beats_per_bar"], 4, 2, 12))
+              mode = s["beat_mode"].lower()
+              pmode = s["piano_mode"].lower()
+              fmt = s["output_format"].lower()
+              return {
+                  "bpb": str(bpb),
+                  "beat_mode": mode if mode in ("auto", "halve", "double") else "auto",
+                  "piano_mode": pmode if pmode in ("once", "bar") else "once",
+                  "drum": str(num(s["drum_level"], 1.0)),
+                  "pad": str(num(s["pad_level"], 1.0)),
+                  "reverb": str(num(s["reverb"], 1.0)),
+                  "offset": str(num(s["loudness_offset"], -3, -30, 10)),
+                  "fmt": fmt if fmt in ("flac", "opus") else "flac",
+                  "stems": "true" if s["save_stems"].lower() in ("true", "yes", "1", "on") else "false",
+              }
+
+          general = read_settings(os.path.join(d, lower["settings.txt"]) if "settings.txt" in lower else "", DEFAULTS)
           items = []
           for f in files:
               stem, ext = os.path.splitext(f)
               if ext.lower() not in exts:
                   continue
               chords = lower.get((stem + ".chords.txt").lower(), "")
+              own = lower.get((stem + ".settings.txt").lower(), "")
+              cfg = clean(read_settings(os.path.join(d, own) if own else "", general))
               title = re.sub(r"[^\w .-]", "", stem)
               title = re.sub(r"\s+", " ", title).strip()[:80].strip(" ._-") or "song"
-              items.append({"idx": len(items), "file": os.path.join(d, f),
-                            "chords": os.path.join(d, chords) if chords else "", "title": title})
+              item = {"idx": len(items), "file": os.path.join(d, f),
+                      "chords": os.path.join(d, chords) if chords else "", "title": title}
+              item.update(cfg)
+              items.append(item)
+              print(title, cfg)
           if not items:
               raise SystemExit("No audio files found in TobeUnplug")
           with open(os.environ["GITHUB_OUTPUT"], "a") as o:
@@ -395,15 +400,15 @@ jobs:
           TITLE: ${{ matrix.title }}
           FILE: ${{ matrix.file }}
           CHORDS: ${{ matrix.chords }}
-          BPB: ${{ inputs.beats_per_bar }}
-          BEAT_MODE: ${{ inputs.beat_mode }}
-          PIANO_MODE: ${{ inputs.piano_mode }}
-          DRUM_LEVEL: ${{ inputs.drum_level }}
-          PAD_LEVEL: ${{ inputs.pad_level }}
-          REVERB: ${{ inputs.reverb }}
-          LOUD_OFFSET: ${{ inputs.loudness_offset }}
-          STEMS: ${{ inputs.save_stems }}
-          FMT: ${{ inputs.output_format }}
+          BPB: ${{ matrix.bpb }}
+          BEAT_MODE: ${{ matrix.beat_mode }}
+          PIANO_MODE: ${{ matrix.piano_mode }}
+          DRUM_LEVEL: ${{ matrix.drum }}
+          PAD_LEVEL: ${{ matrix.pad }}
+          REVERB: ${{ matrix.reverb }}
+          LOUD_OFFSET: ${{ matrix.offset }}
+          STEMS: ${{ matrix.stems }}
+          FMT: ${{ matrix.fmt }}
         run: |
           ffmpeg -y -loglevel error -i "$FILE" -ac 2 -ar 44100 orig.wav
           python unplug.py
